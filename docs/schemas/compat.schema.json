@@ -55,6 +55,10 @@
             }
           }
         },
+        "policy_source": {
+          "type": "string",
+          "description": "Non-secret provenance of the resolved policy: `default`, a selected profile name, or a policy/config file path. Omitted when a library caller supplies the policy directly."
+        },
         "reasons": { "type": "array", "items": { "type": "object" } },
         "diff": { "type": "object" }
       }

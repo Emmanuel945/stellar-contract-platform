@@ -37,6 +37,7 @@
         "type_renamed": "breaking"
       }
     },
+    "policy_source": "default",
     "reasons": [
       {
         "breaking": true,
