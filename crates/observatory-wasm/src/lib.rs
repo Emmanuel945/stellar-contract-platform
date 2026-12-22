@@ -19,7 +19,10 @@ use observatory_core::limits::{
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wasmparser::{ElementItems, ExternalKind, KnownCustom, Parser, Payload, TypeRef, Validator};
+use wasmparser::{
+    CompositeInnerType, ElementItems, ExternalKind, KnownCustom, Parser, Payload, TypeRef,
+    Validator,
+};
 
 /// Custom section name carrying the Soroban contract specification.
 pub const CONTRACT_SPEC_SECTION: &str = "contractspecv0";
@@ -52,6 +55,15 @@ pub const MAX_PRODUCER_ENTRIES: usize = 64;
 /// components is out of scope for this crate.
 pub const COMPONENT_PREAMBLE: [u8; 4] = [0x0d, 0x00, 0x01, 0x00];
 
+/// A resolved WebAssembly function type signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionSignature {
+    /// Parameter value type names, in order.
+    pub params: Vec<String>,
+    /// Result value type names, in order.
+    pub results: Vec<String>,
+}
+
 /// A single import entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportInfo {
@@ -61,6 +73,9 @@ pub struct ImportInfo {
     pub name: String,
     /// Import kind: `func`, `table`, `memory`, `global`, or `tag`.
     pub kind: String,
+    /// Resolved function signature for function imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<FunctionSignature>,
 }
 
 /// A single export entry.
@@ -70,6 +85,9 @@ pub struct ExportInfo {
     pub name: String,
     /// Export kind: `func`, `table`, `memory`, `global`, or `tag`.
     pub kind: String,
+    /// Resolved function signature for function exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<FunctionSignature>,
 }
 
 /// A custom section entry.
@@ -305,12 +323,39 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
         truncated: false,
     };
 
+    let mut types: Vec<Option<FunctionSignature>> = Vec::new();
+    let mut imported_function_types: Vec<u32> = Vec::new();
+    let mut defined_function_types: Vec<u32> = Vec::new();
+
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
         match payload {
             Payload::Version { num, .. } => report.version = u32::from(num),
-            Payload::TypeSection(reader) => report.type_count = reader.count() as usize,
-            Payload::FunctionSection(reader) => report.function_count = reader.count() as usize,
+            Payload::TypeSection(reader) => {
+                report.type_count = reader.count() as usize;
+                for group in reader {
+                    let group = group.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                    for subtype in group.into_types() {
+                        let signature = match subtype.composite_type.inner {
+                            CompositeInnerType::Func(func) => Some(FunctionSignature {
+                                params: func.params().iter().map(ToString::to_string).collect(),
+                                results: func.results().iter().map(ToString::to_string).collect(),
+                            }),
+                            _ => None,
+                        };
+                        types.push(signature);
+                    }
+                }
+            }
+            Payload::FunctionSection(reader) => {
+                report.function_count = reader.count() as usize;
+                for type_index in reader {
+                    let type_index =
+                        type_index.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                    resolve_type_signature(&types, type_index, "function")?;
+                    defined_function_types.push(type_index);
+                }
+            }
             Payload::TableSection(reader) => {
                 report.table_count = reader.count() as usize;
                 for table in reader {
@@ -381,17 +426,30 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
             }
             Payload::ImportSection(reader) => {
                 for import in reader.into_imports() {
-                    if report.imports.len() >= MAX_IMPORTS {
-                        report.truncated = true;
-                        break;
-                    }
                     let import =
                         import.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
-                    report.imports.push(ImportInfo {
-                        module: import.module.to_string(),
-                        name: import.name.to_string(),
-                        kind: type_ref_kind(&import.ty).to_string(),
-                    });
+                    let kind = type_ref_kind(&import.ty);
+                    let signature = match &import.ty {
+                        TypeRef::Func(type_index) | TypeRef::FuncExact(type_index) => {
+                            imported_function_types.push(*type_index);
+                            Some(resolve_type_signature(
+                                &types,
+                                *type_index,
+                                "function import",
+                            )?)
+                        }
+                        _ => None,
+                    };
+                    if report.imports.len() < MAX_IMPORTS {
+                        report.imports.push(ImportInfo {
+                            module: import.module.to_string(),
+                            name: import.name.to_string(),
+                            kind: kind.to_string(),
+                            signature,
+                        });
+                    } else {
+                        report.truncated = true;
+                    }
                 }
             }
             Payload::ExportSection(reader) => {
@@ -402,9 +460,21 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                     }
                     let export =
                         export.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                    let kind = external_kind(&export.kind);
+                    let signature = if kind == "func" {
+                        Some(resolve_function_signature(
+                            &types,
+                            &imported_function_types,
+                            &defined_function_types,
+                            export.index,
+                        )?)
+                    } else {
+                        None
+                    };
                     report.exports.push(ExportInfo {
                         name: export.name.to_string(),
-                        kind: external_kind(&export.kind).to_string(),
+                        kind: kind.to_string(),
+                        signature,
                     });
                 }
             }
@@ -624,6 +694,45 @@ fn collect_producers(reader: wasmparser::ProducersSectionReader<'_>) -> (Produce
         }
     }
     (info, truncated)
+}
+
+fn resolve_type_signature(
+    types: &[Option<FunctionSignature>],
+    type_index: u32,
+    context: &str,
+) -> Result<FunctionSignature> {
+    let index = type_index as usize;
+    match types.get(index) {
+        Some(Some(signature)) => Ok(signature.clone()),
+        Some(None) => Err(ObservatoryError::wasm(format!(
+            "{context} references type index {type_index}, which is not a function type"
+        ))),
+        None => Err(ObservatoryError::wasm(format!(
+            "{context} references type index {type_index}, which is out of bounds for {} declared type(s)",
+            types.len()
+        ))),
+    }
+}
+
+fn resolve_function_signature(
+    types: &[Option<FunctionSignature>],
+    imported_function_types: &[u32],
+    defined_function_types: &[u32],
+    function_index: u32,
+) -> Result<FunctionSignature> {
+    let index = function_index as usize;
+    let type_index = if let Some(type_index) = imported_function_types.get(index) {
+        *type_index
+    } else {
+        let defined_index = index.saturating_sub(imported_function_types.len());
+        *defined_function_types.get(defined_index).ok_or_else(|| {
+            ObservatoryError::wasm(format!(
+                "function export references index {function_index}, which is out of bounds for {} declared function(s)",
+                imported_function_types.len() + defined_function_types.len()
+            ))
+        })?
+    };
+    resolve_type_signature(types, type_index, "function export")
 }
 
 fn type_ref_kind(ty: &TypeRef) -> &'static str {
@@ -1004,5 +1113,136 @@ mod tests {
     fn absent_producers_is_not_an_error() {
         let report = inspect(&minimal_module()).unwrap();
         assert!(report.producers.is_none());
+    }
+
+    #[test]
+    fn resolves_typed_function_imports_and_exports() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (type $unary (func (param i32) (result i64)))
+                (import "env" "log" (func $log (param i32 i64) (result f32)))
+                (import "env" "mem" (memory 1))
+                (import "env" "tab" (table 1 funcref))
+                (import "env" "g_in" (global i32))
+                (func $run (type $unary) i64.const 0)
+                (export "run" (func $run))
+                (export "log" (func $log))
+                (export "mem" (memory 0))
+                (global (export "g_out") i32 (i32.const 1))
+            )"#,
+        )
+        .unwrap();
+        let report = inspect(&wasm).unwrap();
+
+        let log = report
+            .imports
+            .iter()
+            .find(|import| import.name == "log")
+            .expect("log import");
+        assert_eq!(
+            log.signature,
+            Some(FunctionSignature {
+                params: vec!["i32".to_string(), "i64".to_string()],
+                results: vec!["f32".to_string()],
+            })
+        );
+
+        for name in ["mem", "tab", "g_in"] {
+            let import = report
+                .imports
+                .iter()
+                .find(|import| import.name == name)
+                .expect("non-function import");
+            assert_eq!(import.signature, None, "{name}");
+        }
+
+        let run = report
+            .exports
+            .iter()
+            .find(|export| export.name == "run")
+            .expect("run export");
+        assert_eq!(
+            run.signature,
+            Some(FunctionSignature {
+                params: vec!["i32".to_string()],
+                results: vec!["i64".to_string()],
+            })
+        );
+
+        let log_export = report
+            .exports
+            .iter()
+            .find(|export| export.name == "log")
+            .expect("log export");
+        assert_eq!(log_export.signature, log.signature);
+
+        for name in ["mem", "g_out"] {
+            let export = report
+                .exports
+                .iter()
+                .find(|export| export.name == name)
+                .expect("non-function export");
+            assert_eq!(export.signature, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn non_function_entries_omit_signature_and_decode_legacy_json() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "env" "mem" (memory 1))
+                (global (export "g_out") i32 (i32.const 1))
+            )"#,
+        )
+        .unwrap();
+        let report = inspect(&wasm).unwrap();
+        let import = serde_json::to_value(&report.imports[0]).unwrap();
+        assert_eq!(
+            import,
+            serde_json::json!({ "module": "env", "name": "mem", "kind": "memory" })
+        );
+        let export = serde_json::to_value(&report.exports[0]).unwrap();
+        assert_eq!(
+            export,
+            serde_json::json!({ "name": "g_out", "kind": "global" })
+        );
+
+        let legacy: ImportInfo = serde_json::from_value(serde_json::json!({
+            "module": "env",
+            "name": "dbg",
+            "kind": "func"
+        }))
+        .unwrap();
+        assert_eq!(legacy.signature, None);
+    }
+
+    #[test]
+    fn malformed_type_and_function_indices_are_structured_errors() {
+        let mut module = minimal_module();
+        // One `() -> ()` type.
+        module.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+        // One imported function referencing type index 7, which does not exist.
+        module.extend_from_slice(&[2, 9, 1, 3, b'e', b'n', b'v', 1, b'f', 0, 7]);
+        let error = inspect(&module).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Wasm(_)));
+        assert!(error.to_string().contains("type index 7"), "{error}");
+
+        let mut module = minimal_module();
+        module.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+        // One defined function referencing type index 9.
+        module.extend_from_slice(&[3, 2, 1, 9]);
+        let error = inspect(&module).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Wasm(_)));
+        assert!(error.to_string().contains("type index 9"), "{error}");
+
+        let mut module = minimal_module();
+        module.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+        module.extend_from_slice(&[3, 2, 1, 0]);
+        module.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]);
+        // Export function index 5 when only one function exists.
+        module.extend_from_slice(&[7, 9, 1, 5, b'g', b'h', b'o', b's', b't', 0, 5]);
+        let error = inspect(&module).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Wasm(_)));
+        assert!(error.to_string().contains("index 5"), "{error}");
     }
 }

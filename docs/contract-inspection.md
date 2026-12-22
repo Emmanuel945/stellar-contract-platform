@@ -24,8 +24,8 @@ code sections, so an invalid body can still be inspected.
 | `element_segments` | Bounded per-segment item counts. |
 | `tables` | Element type, initial size, and maximum size. |
 | `memories` | Initial/maximum pages, shared flag, and the `memory64` flag. |
-| `imports` | Module, name, and kind, in module order. |
-| `exports` | Name and kind, in module order. |
+| `imports` | Module, name, kind, and an optional resolved function `signature` (`params` and `results` value type names), in module order. |
+| `exports` | Name, kind, and an optional resolved function `signature` (`params` and `results` value type names), in module order. |
 | `custom_sections` | Name and payload size, in module order. |
 | `producers` | Build provenance from the `producers` section (`language`, `processed-by`, `sdk`), when present and valid. |
 | `code_section_bytes` | Size of the code section. |
@@ -41,7 +41,10 @@ code sections, so an invalid body can still be inspected.
   bounded. Memories are capped at `MAX_MEMORIES` (4096); `truncated` reports
   clipping. Counts are still read from section headers, so they stay exact when
   a summary list is clipped.
-- Malformed input returns a structured error (`wasm error`).
+- Malformed input returns a structured error (`wasm error`). Function imports
+  and exports resolve their type index against the type section; malformed or
+  non-function type indices return a structured error, and non-function entries
+  omit the `signature` field.
 - The `producers` section is decoded into bounded lists (at most
   `MAX_PRODUCER_ENTRIES` entries across all categories); its absence is not an
   error, and tool names are preserved verbatim.

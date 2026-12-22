@@ -2414,6 +2414,37 @@ fn print_inspect(payload: &serde_json::Value) {
             "absent"
         }
     );
+    if let Some(imports) = wasm["imports"]
+        .as_array()
+        .filter(|entries| !entries.is_empty())
+    {
+        println!("imports:");
+        for import in imports {
+            let module = import["module"].as_str().unwrap_or_default();
+            let name = import["name"].as_str().unwrap_or_default();
+            let kind = import["kind"].as_str().unwrap_or_default();
+            let signature = import
+                .get("signature")
+                .and_then(format_wasm_signature)
+                .unwrap_or_default();
+            println!("  import {kind} {module}.{name}{signature}");
+        }
+    }
+    if let Some(exports) = wasm["exports"]
+        .as_array()
+        .filter(|entries| !entries.is_empty())
+    {
+        println!("exports:");
+        for export in exports {
+            let name = export["name"].as_str().unwrap_or_default();
+            let kind = export["kind"].as_str().unwrap_or_default();
+            let signature = export
+                .get("signature")
+                .and_then(format_wasm_signature)
+                .unwrap_or_default();
+            println!("  export {kind} {name}{signature}");
+        }
+    }
     if let Some(audit) = payload.get("audit").filter(|value| !value.is_null()) {
         let suppressed = audit["suppressed"].as_u64().unwrap_or(0);
         let baselined = audit["baselined_findings"].as_array().map_or(0, Vec::len);
@@ -2471,6 +2502,26 @@ fn print_inspect(payload: &serde_json::Value) {
             println!("custom section `{name}`: absent");
         }
     }
+}
+
+fn format_wasm_signature(signature: &serde_json::Value) -> Option<String> {
+    let params = signature.get("params")?.as_array()?;
+    let results = signature.get("results")?.as_array()?;
+    let params = params
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let results = results
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    let results = if results.is_empty() {
+        "()".to_string()
+    } else {
+        results.join(", ")
+    };
+    Some(format!("({params}) -> {results}"))
 }
 
 fn print_spec(spec: &observatory_spec::ContractSpec, summary: &observatory_spec::SpecReport) {
