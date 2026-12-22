@@ -1737,7 +1737,7 @@ fn verify_interface_reports_a_match_against_a_fixture() {
     );
     let wasm_file = write_temp(&wasm, ".wasm");
     let fixture_file = write_temp(fixture.as_bytes(), ".json");
-    binary()
+    let output = binary()
         .args([
             "verify",
             "interface",
@@ -1754,7 +1754,12 @@ fn verify_interface_reports_a_match_against_a_fixture() {
         .stdout(predicate::str::contains(
             "\"source_verification\": \"not_performed\"",
         ))
-        .stdout(predicate::str::contains("\"compatibility\""));
+        .stdout(predicate::str::contains("\"compatibility\""))
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["compatibility"]["policy_source"], "default");
 }
 
 #[test]
@@ -2333,7 +2338,7 @@ fn policy_file_selects_rules_and_echoes_the_resolved_policy() {
           event_change_is_breaking: false\n",
         ".yml",
     );
-    binary()
+    let output = binary()
         .args([
             "compat",
             old.path().to_str().unwrap(),
@@ -2345,7 +2350,15 @@ fn policy_file_selects_rules_and_echoes_the_resolved_policy() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"status\": \"compatible\""))
-        .stdout(predicate::str::contains("\"function_removed\": \"note\""));
+        .stdout(predicate::str::contains("\"function_removed\": \"note\""))
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        document["data"]["policy_source"],
+        lenient.path().to_str().unwrap()
+    );
 
     let invalid = write_temp(b"function_removal_is_breaking: sometimes\n", ".yml");
     binary()
@@ -2361,6 +2374,73 @@ fn policy_file_selects_rules_and_echoes_the_resolved_policy() {
         .code(2)
         .stdout(predicate::str::contains("function_removal_is_breaking"))
         .stdout(predicate::str::contains("\"code\":\"invalid_input\""));
+}
+
+#[test]
+fn compat_reports_distinct_policy_sources_for_default_profile_file_and_config() {
+    let old = write_temp(
+        &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
+        ".wasm",
+    );
+    let new = write_temp(&module_with_spec(&[spec_function("a", &[], None)]), ".wasm");
+    let old_path = old.path().to_str().unwrap();
+    let new_path = new.path().to_str().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let output = binary()
+        .current_dir(directory.path())
+        .args(["compat", old_path, new_path, "--json"])
+        .assert()
+        .code(6)
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["policy_source"], "default");
+
+    let profile_config = config_fixture();
+    let output = binary()
+        .args([
+            "compat",
+            old_path,
+            new_path,
+            "--config",
+            profile_config.path().to_str().unwrap(),
+            "--profile",
+            "testnet",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["policy_source"], "testnet");
+
+    let config = write_temp(
+        b"analysis:\n  compatibility:\n    policy: lenient\n",
+        ".yml",
+    );
+    let output = binary()
+        .args([
+            "compat",
+            old_path,
+            new_path,
+            "--config",
+            config.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        document["data"]["policy_source"],
+        config.path().to_str().unwrap()
+    );
 }
 
 fn config_fixture() -> tempfile::NamedTempFile {

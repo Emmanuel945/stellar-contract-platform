@@ -980,24 +980,40 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             policy_file,
         } => {
             reject_two_stdin(old, new)?;
-            let policy = if let Some(path) = policy_file {
-                observatory_platform::load_policy(path)?
-            } else {
-                match policy.as_deref() {
-                    Some("strict") => observatory_platform::CompatibilityPolicy::strict(),
-                    Some("lenient") => observatory_platform::CompatibilityPolicy::lenient(),
-                    Some("additive") => observatory_platform::CompatibilityPolicy::additive(),
-                    Some(other) => {
+            let (policy, policy_source) = if let Some(path) = policy_file {
+                (
+                    observatory_platform::load_policy(path)?,
+                    path.display().to_string(),
+                )
+            } else if let Some(name) = policy.as_deref() {
+                let policy = match name {
+                    "strict" => observatory_platform::CompatibilityPolicy::strict(),
+                    "lenient" => observatory_platform::CompatibilityPolicy::lenient(),
+                    "additive" => observatory_platform::CompatibilityPolicy::additive(),
+                    other => {
                         return Err(ObservatoryError::invalid(format!(
                             "unknown policy `{other}`; expected strict, lenient, or additive"
                         )))
                     }
-                    None => project.compatibility_policy_for(cli.profile.as_deref())?,
-                }
+                };
+                (policy, format!("preset:{name}"))
+            } else {
+                let selected_profile = project.selected_profile(cli.profile.as_deref())?;
+                let profile_name = cli.profile.as_deref().or(project.profile.as_deref());
+                let policy = project.compatibility_policy_for(cli.profile.as_deref())?;
+                let source = if selected_profile.is_some_and(|profile| profile.policy.is_some()) {
+                    profile_name.unwrap_or("profile").to_string()
+                } else if let Some(path) = &config_path {
+                    path.display().to_string()
+                } else {
+                    "default".to_string()
+                };
+                (policy, source)
             };
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
-            let assessment = assess(&old_interface, &new_interface, policy);
+            let assessment =
+                assess(&old_interface, &new_interface, policy).with_policy_source(policy_source);
             emit(format, cli.compact, "compat", &assessment, || {
                 print_compat(&assessment)
             })?;
@@ -1143,10 +1159,13 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 rpc_url.as_deref(),
                 &network,
             )?;
-            let (result, deployed_interface) =
+            let (mut result, deployed_interface) =
                 observatory_verify::verify_interface_with_deployed_code(
                     &bytes, &client, contract, &network,
                 )?;
+            if let Some(compatibility) = result.compatibility.take() {
+                result.compatibility = Some(compatibility.with_policy_source("default"));
+            }
             emit(format, cli.compact, "verify.interface", &result, || {
                 print_interface_verification(&result);
             })?;
@@ -2536,6 +2555,9 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
         CompatibilityStatus::Unknown => "unknown",
     };
     println!("status: {status}");
+    if let Some(source) = &assessment.policy_source {
+        println!("policy_source: {source}");
+    }
     for reason in &assessment.reasons {
         println!(
             "  {} {}",

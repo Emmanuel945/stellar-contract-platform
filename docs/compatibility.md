@@ -122,6 +122,30 @@ is an invalid-policy error (exit code `2`) whose message names the offending
 field or kind. The JSON report echoes the resolved policy in its canonical
 `rules` form so a reviewer can see exactly what was applied.
 
+## Policy source
+
+Compatibility reports also record `policy_source`, a non-secret description of
+where the resolved policy came from:
+
+- `default` when the built-in default policy was used (no config file, profile
+  override, or preset flag);
+- the selected profile name when a profile's `policy` override was applied;
+- the policy file path when `--policy-file` was used;
+- the config file path when the base `analysis.compatibility.policy` was loaded
+  from a project config file;
+- `preset:<name>` when `--policy` selected a preset directly.
+
+Only the provenance value is recorded; configuration contents, policy document
+contents, and secrets are never copied into the report. The
+`verify interface` report includes the same `policy_source` field inside its
+embedded `compatibility` object (`default` because that comparison always uses
+the built-in strict policy).
+
+Library callers that construct a `CompatibilityPolicy` directly and call
+`assess` get `policy_source` omitted, so existing serialized fixtures stay
+unchanged. Use `CompatibilityAssessment::with_policy_source` to set it when
+needed.
+
 ## Why a policy
 
 Compatibility depends on consumers. A removed event may break an indexer while
@@ -149,6 +173,7 @@ assumption explicit and reviewable rather than baking it into the tool.
       "event_changed": "breaking"
     }
   },
+  "policy_source": "default",
   "reasons": [
     { "breaking": true, "path": "function::transfer", "message": "..." }
   ],

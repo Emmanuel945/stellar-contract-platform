@@ -354,6 +354,12 @@ pub struct CompatibilityAssessment {
     pub status: CompatibilityStatus,
     /// The active policy.
     pub policy: CompatibilityPolicy,
+    /// Non-secret description of where the policy came from, when it was
+    /// resolved by a caller such as the CLI (for example `default`, a profile
+    /// name, or a policy file path). Library callers that construct a policy
+    /// directly leave this absent so serialized fixtures stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_source: Option<String>,
     /// Reasons that contributed to the verdict, deterministically ordered.
     pub reasons: Vec<CompatibilityReason>,
     /// The underlying diff.
@@ -365,6 +371,13 @@ impl CompatibilityAssessment {
     #[must_use]
     pub fn is_incompatible(&self) -> bool {
         self.status == CompatibilityStatus::Incompatible
+    }
+
+    /// Record a non-secret description of where the policy came from.
+    #[must_use]
+    pub fn with_policy_source(mut self, source: impl Into<String>) -> Self {
+        self.policy_source = Some(source.into());
+        self
     }
 }
 
@@ -381,6 +394,7 @@ pub fn assess(
         return CompatibilityAssessment {
             status: CompatibilityStatus::Unknown,
             policy,
+            policy_source: None,
             reasons: vec![CompatibilityReason {
                 breaking: false,
                 path: "interface".to_string(),
@@ -416,6 +430,7 @@ pub fn assess(
     CompatibilityAssessment {
         status,
         policy,
+        policy_source: None,
         reasons,
         diff,
     }
@@ -618,6 +633,23 @@ mod tests {
         let first = assess(&old, &new, CompatibilityPolicy::default());
         let second = assess(&old, &new, CompatibilityPolicy::default());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn assessment_omits_policy_source_without_caller_provenance() {
+        let old = interface(vec![spec_function("a", &[], None)]);
+        let new = interface(vec![spec_function("a", &[], None)]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::default());
+        assert_eq!(assessment.policy_source, None);
+        let value = serde_json::to_value(&assessment).unwrap();
+        assert!(value.get("policy_source").is_none(), "{value}");
+        let decoded: CompatibilityAssessment = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.policy_source, None);
+
+        let sourced = assessment.with_policy_source("default");
+        assert_eq!(sourced.policy_source.as_deref(), Some("default"));
+        let value = serde_json::to_value(&sourced).unwrap();
+        assert_eq!(value["policy_source"], "default");
     }
 
     #[test]
