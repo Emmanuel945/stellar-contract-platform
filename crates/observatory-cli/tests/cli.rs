@@ -888,13 +888,32 @@ fn spec_type_renders_udt_documentation() {
 
 #[test]
 fn fingerprint_is_sha256() {
-    let file = write_temp(&minimal_module(), ".wasm");
-    binary()
+    let module = minimal_module();
+    let file = write_temp(&module, ".wasm");
+    let output = binary()
         .args(["fingerprint", file.path().to_str().unwrap(), "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("artifact_sha256"))
-        .stdout(predicate::str::contains("interface_sha256"));
+        .output()
+        .expect("run fingerprint");
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).expect("fingerprint JSON");
+    let data = &document["data"];
+    assert_eq!(data["algorithm"], "sha256");
+    assert_eq!(data["version"], 1);
+    assert_eq!(
+        data["artifact_sha256"],
+        observatory_wasm::artifact_fingerprint(&module)
+    );
+    assert_eq!(data["artifact_sha256"].as_str().unwrap().len(), 64);
+    assert!(data["interface_sha256"].is_null());
+
+    let human = binary()
+        .args(["fingerprint", file.path().to_str().unwrap()])
+        .output()
+        .expect("run fingerprint human");
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).expect("utf-8 output");
+    assert!(stdout.contains("algorithm: sha256"));
+    assert!(stdout.contains("version: 1"));
 }
 
 #[test]

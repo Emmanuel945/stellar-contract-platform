@@ -267,7 +267,8 @@ Returns the compatibility assessment. `policy` is `strict` (default),
 `lenient`, or `additive`.
 
 ### `POST /api/v1/contracts/fingerprint`
-Body: `{ "wasm_base64": "..." }`. Returns artifact and interface fingerprints.
+Body: `{ "wasm_base64": "..." }`. Returns artifact and interface fingerprints
+with `algorithm` (`sha256`) and fingerprint `version` (`1`) metadata.
 
 ### `POST /api/v1/contracts/security`
 Body: `{ "wasm_base64": "..." }`. Returns bounded heuristic findings.

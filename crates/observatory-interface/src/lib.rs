@@ -27,6 +27,7 @@ use observatory_core::{ObservatoryError, Result};
 use observatory_spec::{
     ContractSpec, SpecEnum, SpecErrorEnum, SpecEvent, SpecFunction, SpecStruct, SpecType, SpecUnion,
 };
+pub use observatory_wasm::{FingerprintAlgorithm, FINGERPRINT_VERSION};
 use serde::{Deserialize, Serialize};
 
 /// Version of the canonical interface representation.
@@ -304,6 +305,9 @@ impl ContractInterface {
     }
 
     /// The deterministic SHA-256 fingerprint of the canonical interface.
+    ///
+    /// [`FINGERPRINT_VERSION`] identifies the hashing input definition and
+    /// [`FingerprintAlgorithm`] identifies the digest algorithm.
     pub fn fingerprint(&self) -> Result<String> {
         self.fingerprint_with(CanonicalizeOptions::standard())
     }

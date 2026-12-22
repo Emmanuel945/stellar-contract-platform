@@ -1955,6 +1955,25 @@ mod tests {
         assert_eq!(api.handle(&request, "ip", 0).status, 400);
     }
 
+    #[test]
+    fn fingerprint_endpoint_reports_algorithm_and_version() {
+        let (api, key) = api_with_developer();
+        let request = with_key(
+            post(
+                "/api/v1/contracts/fingerprint",
+                serde_json::json!({ "wasm_base64": contract() }),
+            ),
+            &key,
+        );
+        let response = api.handle(&request, "ip", 0);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["data"]["algorithm"], "sha256");
+        assert_eq!(body["data"]["version"], 1);
+        assert_eq!(body["data"]["artifact_sha256"].as_str().unwrap().len(), 64);
+        assert!(body["data"]["interface_sha256"].is_string());
+    }
+
     fn metrics_snapshot(api: &Api) -> serde_json::Value {
         let mut request = get(METRICS_PATH);
         request.query = Some("format=json".to_string());

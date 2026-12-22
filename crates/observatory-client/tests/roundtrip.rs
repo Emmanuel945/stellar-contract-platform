@@ -95,6 +95,12 @@ fn round_trips_every_endpoint_against_a_local_instance() {
     assert!(assessment.reasons.iter().any(|reason| reason.breaking));
 
     let fingerprint = client.fingerprint(&wasm).unwrap();
+    assert_eq!(fingerprint.algorithm.as_str(), "sha256");
+    assert_eq!(fingerprint.version, 1);
+    assert_eq!(
+        fingerprint.artifact_sha256,
+        observatory_wasm::artifact_fingerprint(&wasm)
+    );
     assert_eq!(fingerprint.artifact_sha256.len(), 64);
     assert!(fingerprint.interface_sha256.is_some());
 

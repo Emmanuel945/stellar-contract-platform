@@ -139,7 +139,8 @@ document; see [compatibility.md](compatibility.md). The GitHub Action exposes
 ### `fingerprint <WASM>`
 
 Prints the artifact SHA-256 and, when a specification is present, the canonical
-interface fingerprint.
+interface fingerprint. Output always includes the fingerprint metadata:
+`algorithm` is `sha256` and `version` is `1` by default.
 
 `--explain` adds a stable per-component list with byte sizes and hex digests
 for `artifact`, `contract_spec` (raw `contractspecv0` payload), and

@@ -9,6 +9,21 @@ Fingerprints provide stable identity for artifacts and interfaces.
 | Artifact SHA-256 | The exact WASM bytes | Interface meaning, source |
 | Interface SHA-256 | The canonical interface (functions, types, events) | Implementation, metadata |
 
+## Fingerprint metadata
+
+Fingerprint reports include the metadata needed to interpret the digest:
+
+- `algorithm` identifies the hash algorithm and is currently `sha256`.
+- `version` identifies the fingerprint input definition and is currently `1`.
+
+Both fields are emitted by the CLI JSON report, the REST API response, and the
+library responses (`observatory_wasm::FingerprintAlgorithm` and
+`observatory_wasm::FINGERPRINT_VERSION` expose the defaults). The metadata does
+not change the digest calculation: the default SHA-256 digests remain
+byte-identical. Bump the version only when the hashed input definition changes,
+and identify a new hash algorithm by its `algorithm` value rather than reusing
+the SHA-256 identifier.
+
 ## Artifact fingerprint
 
 `fingerprint <wasm>` prints the SHA-256 of the artifact bytes. This is the same
