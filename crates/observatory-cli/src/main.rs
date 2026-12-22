@@ -195,10 +195,16 @@ enum Command {
     },
     /// Diff two contract interfaces.
     Diff {
-        /// Baseline contract WASM, or `-` to read from stdin.
+        /// Baseline contract WASM or canonical interface JSON, or `-` to read from stdin.
         old: PathBuf,
-        /// Updated contract WASM, or `-` to read from stdin (not both).
+        /// Updated contract WASM or canonical interface JSON, or `-` to read from stdin (not both).
         new: PathBuf,
+        /// Explicit input format for the baseline (overrides format detection by extension).
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        old_format: Option<DiffInputFormatArg>,
+        /// Explicit input format for the updated side (overrides format detection by extension).
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        new_format: Option<DiffInputFormatArg>,
         /// Render the diff as Markdown (human mode only).
         #[arg(long)]
         markdown: bool,
@@ -517,6 +523,23 @@ impl From<FormatArg> for OutputFormat {
             FormatArg::Sarif => OutputFormat::Sarif,
             // JUnit is handled separately by the CLI before `run`.
             FormatArg::Junit => OutputFormat::Human,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum DiffInputFormatArg {
+    /// A compiled contract WASM artifact.
+    Wasm,
+    /// A canonical contract interface JSON document.
+    Json,
+}
+
+impl From<DiffInputFormatArg> for InterfaceInputFormat {
+    fn from(value: DiffInputFormatArg) -> Self {
+        match value {
+            DiffInputFormatArg::Wasm => InterfaceInputFormat::Wasm,
+            DiffInputFormatArg::Json => InterfaceInputFormat::Json,
         }
     }
 }
@@ -964,10 +987,18 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Diff { old, new, markdown } => {
+        Command::Diff {
+            old,
+            new,
+            old_format,
+            new_format,
+            markdown,
+        } => {
             reject_two_stdin(old, new)?;
-            let old_interface = load_interface(old)?;
-            let new_interface = load_interface(new)?;
+            let old_interface =
+                load_interface_with_format(old, old_format.map(InterfaceInputFormat::from))?;
+            let new_interface =
+                load_interface_with_format(new, new_format.map(InterfaceInputFormat::from))?;
             let result = diff(&old_interface, &new_interface);
             if *markdown && format == OutputFormat::Human {
                 print!("{}", observatory_diff::render_markdown(&result));
@@ -1665,6 +1696,57 @@ fn reject_two_stdin(old: &Path, new: &Path) -> Result<()> {
 fn load_interface(path: &Path) -> Result<ContractInterface> {
     let bytes = load_wasm_input(path)?;
     ContractInterface::from_wasm(&bytes)
+}
+
+enum InterfaceInputFormat {
+    Wasm,
+    Json,
+}
+
+/// Detect the interface input format from the explicit override, or from the
+/// `.json` extension when no override is provided. Stdin defaults to WASM.
+fn interface_input_format(
+    path: &Path,
+    explicit: Option<InterfaceInputFormat>,
+) -> InterfaceInputFormat {
+    if let Some(format) = explicit {
+        return format;
+    }
+    let is_json = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+    if is_json {
+        InterfaceInputFormat::Json
+    } else {
+        InterfaceInputFormat::Wasm
+    }
+}
+
+fn load_interface_with_format(
+    path: &Path,
+    explicit: Option<InterfaceInputFormat>,
+) -> Result<ContractInterface> {
+    let format = interface_input_format(path, explicit);
+    match format {
+        InterfaceInputFormat::Wasm => load_interface(path),
+        InterfaceInputFormat::Json => {
+            let bytes = if is_stdin(path) {
+                observatory_core::limits::read_bounded(
+                    std::io::stdin().lock(),
+                    MAX_WASM_BYTES,
+                    "stdin (`-`)",
+                )?
+            } else {
+                std::fs::read(path).map_err(|error| {
+                    ObservatoryError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("cannot read `{}`: {error}", path.display()),
+                    ))
+                })?
+            };
+            ContractInterface::from_json(&bytes)
+        }
+    }
 }
 
 fn rpc_transport_description() -> &'static str {

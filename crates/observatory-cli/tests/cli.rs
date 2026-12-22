@@ -1100,6 +1100,57 @@ fn fingerprint_explain_separates_code_only_and_spec_only_changes() {
 }
 
 #[test]
+fn diff_accepts_exported_interface_json_against_wasm() {
+    let old_wasm = module_with_spec(&[
+        spec_function("a", &[], None),
+        spec_function("b", &[], None),
+    ]);
+    let new_wasm = module_with_spec(&[spec_function("a", &[], None)]);
+    let exported = observatory_interface::ContractInterface::from_wasm(&old_wasm).unwrap();
+    let interface_json = write_temp(&exported.canonical_json().unwrap(), ".json");
+    let new = write_temp(&new_wasm, ".wasm");
+
+    let first = binary()
+        .args([
+            "diff",
+            interface_json.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("function::b"))
+        .stdout(predicate::str::contains("breaking"))
+        .get_output()
+        .stdout
+        .clone();
+    let second = binary()
+        .args([
+            "diff",
+            interface_json.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(first, second, "JSON vs WASM diff must be deterministic");
+
+    let invalid = write_temp(b"{not json", ".json");
+    binary()
+        .args([
+            "diff",
+            invalid.path().to_str().unwrap(),
+            new.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("invalid interface JSON"));
+}
+
+#[test]
 fn diff_and_compat_report_breaking_change() {
     let old = write_temp(
         &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),
