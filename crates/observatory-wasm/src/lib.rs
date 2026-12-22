@@ -499,6 +499,38 @@ pub fn extract_custom_section(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>
     Ok(None)
 }
 
+/// Fingerprint hash algorithm identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FingerprintAlgorithm {
+    /// SHA-256.
+    #[default]
+    #[serde(rename = "sha256")]
+    Sha256,
+}
+
+impl FingerprintAlgorithm {
+    /// The stable wire name of the algorithm.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
+impl std::fmt::Display for FingerprintAlgorithm {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Version of the fingerprint input definition.
+///
+/// Bump this only when the hashed input representation changes. It does not
+/// select a hash algorithm; that is identified by [`FingerprintAlgorithm`].
+pub const FINGERPRINT_VERSION: u32 = 1;
+
 /// Compute the canonical artifact fingerprint (SHA-256 of the bytes).
 #[must_use]
 pub fn artifact_fingerprint(bytes: &[u8]) -> String {
@@ -897,6 +929,17 @@ mod tests {
         let b = artifact_fingerprint(&module_with_custom_section("x", &[1]));
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn fingerprint_metadata_defaults_to_sha256_version_1() {
+        assert_eq!(
+            FingerprintAlgorithm::default(),
+            FingerprintAlgorithm::Sha256
+        );
+        assert_eq!(FingerprintAlgorithm::Sha256.as_str(), "sha256");
+        assert_eq!(FingerprintAlgorithm::Sha256.to_string(), "sha256");
+        assert_eq!(FINGERPRINT_VERSION, 1);
     }
 
     #[test]

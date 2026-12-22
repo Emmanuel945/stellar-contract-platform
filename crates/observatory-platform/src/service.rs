@@ -13,7 +13,7 @@ use observatory_interface::ContractInterface;
 use observatory_rpc::{RpcClient, Transport};
 use observatory_spec::{parse_wasm, summarize, ContractSpec, SpecReport};
 use observatory_verify::{verify_local_vs_deployed, VerificationResult};
-use observatory_wasm::{inspect, WasmReport};
+use observatory_wasm::{inspect, FingerprintAlgorithm, WasmReport, FINGERPRINT_VERSION};
 use serde::Serialize;
 
 /// Stateless application service over the contract-intelligence engine.
@@ -43,6 +43,10 @@ pub struct SpecOutcome {
 /// Outcome of fingerprinting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FingerprintOutcome {
+    /// Hash algorithm used for the digests.
+    pub algorithm: FingerprintAlgorithm,
+    /// Version of the fingerprint input definition.
+    pub version: u32,
     /// SHA-256 of the artifact bytes.
     pub artifact_sha256: String,
     /// Fingerprint of the canonical interface, when present.
@@ -115,6 +119,8 @@ impl Observatory {
             Err(_) => None,
         };
         Ok(FingerprintOutcome {
+            algorithm: FingerprintAlgorithm::Sha256,
+            version: FINGERPRINT_VERSION,
             artifact_sha256,
             interface_sha256,
         })
@@ -214,9 +220,17 @@ mod tests {
 
     #[test]
     fn fingerprint_is_stable_and_meaningful() {
-        let a = Observatory.fingerprint(&contract()).unwrap();
-        let b = Observatory.fingerprint(&contract()).unwrap();
+        let contract = contract();
+        let a = Observatory.fingerprint(&contract).unwrap();
+        let b = Observatory.fingerprint(&contract).unwrap();
         assert_eq!(a, b);
+        assert_eq!(a.algorithm, FingerprintAlgorithm::Sha256);
+        assert_eq!(a.version, 1);
+        assert_eq!(a.version, FINGERPRINT_VERSION);
+        assert_eq!(
+            a.artifact_sha256,
+            observatory_wasm::artifact_fingerprint(&contract)
+        );
         assert_eq!(a.artifact_sha256.len(), 64);
         assert!(a.interface_sha256.is_some());
     }

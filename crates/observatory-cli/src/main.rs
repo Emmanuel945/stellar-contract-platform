@@ -1057,6 +1057,8 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 .as_ref()
                 .map(|details| details.sha256.clone());
             let mut payload = serde_json::json!({
+                "algorithm": observatory_wasm::FingerprintAlgorithm::Sha256.as_str(),
+                "version": observatory_wasm::FINGERPRINT_VERSION,
                 "artifact_sha256": artifact.clone(),
                 "interface_sha256": interface,
             });
@@ -2606,6 +2608,18 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
 }
 
 fn print_fingerprint(payload: &serde_json::Value) {
+    println!(
+        "algorithm: {}",
+        payload["algorithm"]
+            .as_str()
+            .unwrap_or_else(|| observatory_wasm::FingerprintAlgorithm::Sha256.as_str())
+    );
+    println!(
+        "version: {}",
+        payload["version"]
+            .as_u64()
+            .unwrap_or(u64::from(observatory_wasm::FINGERPRINT_VERSION))
+    );
     println!("artifact_sha256: {}", payload["artifact_sha256"]);
     if let Some(interface) = payload["interface_sha256"].as_str() {
         println!("interface_sha256: {interface}");
