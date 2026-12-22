@@ -140,6 +140,10 @@ enum Command {
         /// Render the diff as Markdown (human mode only).
         #[arg(long)]
         markdown: bool,
+        /// Show only breaking changes in human/Markdown output; JSON keeps the
+        /// full summary and filters `changes` to breaking entries.
+        #[arg(long)]
+        breaking_only: bool,
     },
     /// Assess compatibility of two contract interfaces.
     Compat {
@@ -859,15 +863,31 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Diff { old, new, markdown } => {
+        Command::Diff {
+            old,
+            new,
+            markdown,
+            breaking_only,
+        } => {
             reject_two_stdin(old, new)?;
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
             let result = diff(&old_interface, &new_interface);
-            if *markdown && format == OutputFormat::Human {
-                print!("{}", observatory_diff::render_markdown(&result));
+            let filtered;
+            let view = if *breaking_only {
+                filtered = result.breaking_only();
+                &filtered
             } else {
-                emit(format, cli.compact, "diff", &result, || print_diff(&result))?;
+                &result
+            };
+            if *markdown && format == OutputFormat::Human {
+                if *breaking_only {
+                    print!("{}", observatory_diff::render_markdown_breaking_only(&result));
+                } else {
+                    print!("{}", observatory_diff::render_markdown(&result));
+                }
+            } else {
+                emit(format, cli.compact, "diff", view, || print_diff(view))?;
             }
             Ok(ObservatoryExit::Success)
         }
