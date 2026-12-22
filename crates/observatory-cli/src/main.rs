@@ -25,10 +25,11 @@ use observatory_deployment::{
     build_manifest_report, ManifestComparisonReport, ManifestEntryOutcome, DEFAULT_LEFT_NETWORK,
     DEFAULT_RIGHT_NETWORK,
 };
-use observatory_diff::{diff, Severity};
+use observatory_diff::{diff, AllowlistFile, Severity};
 use observatory_interface::ContractInterface;
 use observatory_output::{report, ErrorReport};
 use observatory_rpc::{Endpoint, MockTransport, RpcClient, Transport};
+use observatory_spec::SpecEntityKind;
 use observatory_verify::VerificationStatus;
 use serde::Serialize;
 
@@ -93,11 +94,17 @@ enum Command {
         /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
         /// Show a single function by name.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "type")]
         function: Option<String>,
         /// Show a single type by name.
         #[arg(long, value_name = "TYPE")]
         r#type: Option<String>,
+        /// Case-insensitive substring filter on entity names.
+        #[arg(long, value_name = "QUERY")]
+        search: Option<String>,
+        /// Restrict results to one entity kind.
+        #[arg(long, value_enum, value_name = "KIND")]
+        kind: Option<SpecKindArg>,
     },
     /// Analyze contract events from a JSON fixture, mock `getEvents` page, or live RPC.
     Events {
@@ -140,6 +147,9 @@ enum Command {
         /// Render the diff as Markdown (human mode only).
         #[arg(long)]
         markdown: bool,
+        /// Versioned allowlist file of acknowledged changes (`.json`, `.yml`/`.yaml`, or `.toml`).
+        #[arg(long, value_name = "FILE")]
+        allowlist: Option<PathBuf>,
     },
     /// Assess compatibility of two contract interfaces.
     Compat {
@@ -427,6 +437,35 @@ impl From<SdkPolicyArg> for observatory_verify::SdkCompatibilityPolicy {
             SdkPolicyArg::Patch => Self::Patch,
             SdkPolicyArg::Minor => Self::Minor,
             SdkPolicyArg::Major => Self::Major,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SpecKindArg {
+    /// Functions.
+    Function,
+    /// Structs.
+    Struct,
+    /// Enums.
+    Enum,
+    /// Unions.
+    Union,
+    /// Error enums.
+    ErrorEnum,
+    /// Events.
+    Event,
+}
+
+impl From<SpecKindArg> for SpecEntityKind {
+    fn from(value: SpecKindArg) -> Self {
+        match value {
+            SpecKindArg::Function => SpecEntityKind::Function,
+            SpecKindArg::Struct => SpecEntityKind::Struct,
+            SpecKindArg::Enum => SpecEntityKind::Enum,
+            SpecKindArg::Union => SpecEntityKind::Union,
+            SpecKindArg::ErrorEnum => SpecEntityKind::ErrorEnum,
+            SpecKindArg::Event => SpecEntityKind::Event,
         }
     }
 }
@@ -761,9 +800,25 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             wasm,
             function,
             r#type,
+            search,
+            kind,
         } => {
             let bytes = load_wasm_input(wasm)?;
-            let spec = observatory_spec::parse_wasm(&bytes)?;
+            let parsed = observatory_spec::parse_wasm(&bytes)?;
+            let kind = kind.map(SpecEntityKind::from);
+            if let Some(kind) = kind {
+                if function.is_some() && kind != SpecEntityKind::Function {
+                    return Err(ObservatoryError::invalid(format!(
+                        "--function cannot be combined with --kind {kind}"
+                    )));
+                }
+                if r#type.is_some() && !kind.is_type() {
+                    return Err(ObservatoryError::invalid(format!(
+                        "--type cannot be combined with --kind {kind}"
+                    )));
+                }
+            }
+            let spec = parsed.filtered(search.as_deref(), kind);
             let summary = observatory_spec::summarize(&spec);
             if let Some(name) = function {
                 let found = spec.function(name).cloned().ok_or_else(|| {
@@ -859,11 +914,28 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Diff { old, new, markdown } => {
+        Command::Diff {
+            old,
+            new,
+            markdown,
+            allowlist,
+        } => {
+            // Validate the allowlist before any WASM parsing work.
+            let allowlist = match allowlist {
+                Some(path) => {
+                    let parsed = load_allowlist(path)?;
+                    parsed.validate(&observatory_diff::current_utc_date())?;
+                    Some(parsed)
+                }
+                None => None,
+            };
             reject_two_stdin(old, new)?;
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
-            let result = diff(&old_interface, &new_interface);
+            let mut result = diff(&old_interface, &new_interface);
+            if let Some(allowlist) = &allowlist {
+                result.apply_allowlist(allowlist, &observatory_diff::current_utc_date())?;
+            }
             if *markdown && format == OutputFormat::Human {
                 print!("{}", observatory_diff::render_markdown(&result));
             } else {
@@ -1824,6 +1896,28 @@ fn load_baseline_input(path: &Path) -> Result<BaselineInput> {
     load_suppressions(path).map(BaselineInput::Suppressions)
 }
 
+fn load_allowlist(path: &Path) -> Result<AllowlistFile> {
+    let format = observatory_platform::ConfigFormat::from_path(path)?;
+    let text = read_text(path)?;
+    let parsed: std::result::Result<AllowlistFile, String> = match format {
+        observatory_platform::ConfigFormat::Yaml => {
+            serde_yaml_ng::from_str(&text).map_err(|error| error.to_string())
+        }
+        observatory_platform::ConfigFormat::Toml => {
+            toml::from_str(&text).map_err(|error| error.to_string())
+        }
+        observatory_platform::ConfigFormat::Json => {
+            serde_json::from_str(&text).map_err(|error| error.to_string())
+        }
+    };
+    parsed.map_err(|error| {
+        ObservatoryError::invalid(format!(
+            "invalid allowlist file `{}`: {error}",
+            path.display()
+        ))
+    })
+}
+
 fn load_suppressions(path: &Path) -> Result<observatory_audit::SuppressionFile> {
     let format = observatory_platform::ConfigFormat::from_path(path)?;
     let text = read_text(path)?;
@@ -2229,6 +2323,10 @@ fn print_spec(spec: &observatory_spec::ContractSpec, summary: &observatory_spec:
         println!("  error enum {}", item.name);
         print_doc(&item.doc, "      ");
     }
+    for event in &spec.events {
+        println!("  event {}", event.name);
+        print_doc(&event.doc, "      ");
+    }
 }
 
 fn print_type(spec: &observatory_spec::ContractSpec, name: &str) {
@@ -2295,6 +2393,9 @@ fn print_diff(result: &observatory_diff::InterfaceDiff) {
         "changes: {} breaking, {} non-breaking, {} informational",
         result.summary.breaking, result.summary.non_breaking, result.summary.informational
     );
+    if result.summary.acknowledged > 0 {
+        println!("acknowledged: {}", result.summary.acknowledged);
+    }
     for change in &result.changes {
         let marker = match change.severity {
             Severity::Breaking => "!",
@@ -2302,6 +2403,9 @@ fn print_diff(result: &observatory_diff::InterfaceDiff) {
             Severity::Informational => "~",
         };
         println!("{marker} {}: {}", change.path, change.detail);
+    }
+    for change in &result.acknowledged_changes {
+        println!("= {}: {} (acknowledged)", change.path, change.detail);
     }
 }
 
