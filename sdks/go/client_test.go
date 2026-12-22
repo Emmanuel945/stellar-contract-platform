@@ -704,103 +704,211 @@ func TestOversizedWasmRejectedBeforeHTTP(t *testing.T) {
 }
 
 func TestNewEndpointsMapAPIErrors(t *testing.T) {
-	cases := []struct {
-		name   string
-		status int
-		code   string
-		call   func(context.Context, *Client) error
+	methods := []struct {
+		name string
+		call func(context.Context, *Client) error
 	}{
-		{"events", http.StatusUnauthorized, "unauthorized", func(ctx context.Context, c *Client) error {
+		{"events", func(ctx context.Context, c *Client) error {
 			_, err := c.Events(ctx, EventsRequest{Fixture: []any{}})
 			return err
 		}},
-		{"create job", http.StatusUnauthorized, "unauthorized", func(ctx context.Context, c *Client) error {
+		{"create job", func(ctx context.Context, c *Client) error {
 			_, err := c.CreateJob(ctx, CreateJobRequest{Kind: "analysis"})
 			return err
 		}},
-		{"list jobs", http.StatusForbidden, "forbidden", func(ctx context.Context, c *Client) error {
+		{"list jobs", func(ctx context.Context, c *Client) error {
 			_, err := c.ListJobs(ctx, PageQuery{})
 			return err
 		}},
-		{"get job", http.StatusNotFound, "not_found", func(ctx context.Context, c *Client) error {
-			_, err := c.GetJob(ctx, "missing")
+		{"get job", func(ctx context.Context, c *Client) error {
+			_, err := c.GetJob(ctx, "job-1")
 			return err
 		}},
-		{"cancel job", http.StatusTooManyRequests, "rate_limited", func(ctx context.Context, c *Client) error {
+		{"cancel job", func(ctx context.Context, c *Client) error {
 			_, err := c.CancelJob(ctx, "job-1")
 			return err
 		}},
-		{"create key", http.StatusForbidden, "forbidden", func(ctx context.Context, c *Client) error {
+		{"create key", func(ctx context.Context, c *Client) error {
 			_, err := c.CreateKey(ctx, CreateKeyRequest{Role: "viewer", Label: "ci"})
 			return err
 		}},
-		{"list keys", http.StatusUnauthorized, "unauthorized", func(ctx context.Context, c *Client) error {
+		{"list keys", func(ctx context.Context, c *Client) error {
 			_, err := c.ListKeys(ctx, PageQuery{})
 			return err
 		}},
-		{"revoke key", http.StatusNotFound, "not_found", func(ctx context.Context, c *Client) error {
-			_, err := c.RevokeKey(ctx, "missing")
+		{"revoke key", func(ctx context.Context, c *Client) error {
+			_, err := c.RevokeKey(ctx, "key-1")
 			return err
 		}},
-		{"rotate key", http.StatusNotFound, "not_found", func(ctx context.Context, c *Client) error {
-			_, err := c.RotateKey(ctx, "missing", nil)
+		{"rotate key", func(ctx context.Context, c *Client) error {
+			_, err := c.RotateKey(ctx, "key-1", nil)
 			return err
 		}},
-		{"me", http.StatusUnauthorized, "unauthorized", func(ctx context.Context, c *Client) error {
+		{"me", func(ctx context.Context, c *Client) error {
 			_, err := c.Me(ctx)
 			return err
 		}},
-		{"create webhook", http.StatusForbidden, "forbidden", func(ctx context.Context, c *Client) error {
+		{"create webhook", func(ctx context.Context, c *Client) error {
 			_, err := c.CreateWebhook(ctx, CreateWebhookRequest{URL: "https://example.com/hook", Events: []string{"analysis_completed"}})
 			return err
 		}},
-		{"list webhooks", http.StatusForbidden, "forbidden", func(ctx context.Context, c *Client) error {
+		{"list webhooks", func(ctx context.Context, c *Client) error {
 			_, err := c.ListWebhooks(ctx, PageQuery{})
 			return err
 		}},
-		{"get webhook", http.StatusNotFound, "not_found", func(ctx context.Context, c *Client) error {
-			_, err := c.GetWebhook(ctx, "missing")
+		{"get webhook", func(ctx context.Context, c *Client) error {
+			_, err := c.GetWebhook(ctx, "hook-1")
 			return err
 		}},
-		{"update webhook", http.StatusTooManyRequests, "rate_limited", func(ctx context.Context, c *Client) error {
+		{"update webhook", func(ctx context.Context, c *Client) error {
 			_, err := c.UpdateWebhook(ctx, "hook-1", UpdateWebhookRequest{})
 			return err
 		}},
-		{"delete webhook", http.StatusNotFound, "not_found", func(ctx context.Context, c *Client) error {
-			_, err := c.DeleteWebhook(ctx, "missing")
+		{"delete webhook", func(ctx context.Context, c *Client) error {
+			_, err := c.DeleteWebhook(ctx, "hook-1")
 			return err
 		}},
-		{"audit events", http.StatusForbidden, "forbidden", func(ctx context.Context, c *Client) error {
+		{"audit events", func(ctx context.Context, c *Client) error {
 			_, err := c.AuditEvents(ctx, PageQuery{})
 			return err
 		}},
-		{"verify", http.StatusUnauthorized, "unauthorized", func(ctx context.Context, c *Client) error {
+		{"verify", func(ctx context.Context, c *Client) error {
 			_, err := c.Verify(ctx, VerifyRequest{Wasm: []byte{0}, ContractID: "CABC", Network: "testnet", Endpoint: "https://example.org"})
 			return err
 		}},
-		{"error catalog", http.StatusTooManyRequests, "rate_limited", func(ctx context.Context, c *Client) error {
+		{"error catalog", func(ctx context.Context, c *Client) error {
 			_, err := c.ErrorCatalog(ctx)
 			return err
 		}},
 	}
-	for index, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("X-Request-Id", "req-test")
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(`{"kind":"error","code":"` + tc.code + `","message":"denied"}`))
-			}))
-			defer server.Close()
-			client := newTestClient(t, server, "")
-			err := tc.call(context.Background(), client)
-			var apiErr *APIError
-			if !errors.As(err, &apiErr) {
-				t.Fatalf("case %d: expected *APIError, got %T: %v", index, err, err)
-			}
-			if apiErr.StatusCode != tc.status || apiErr.Code != tc.code || apiErr.RequestID != "req-test" {
-				t.Fatalf("case %d: unexpected APIError: %+v", index, apiErr)
-			}
+	statuses := []struct {
+		status int
+		code   string
+	}{
+		{http.StatusUnauthorized, "unauthorized"},
+		{http.StatusForbidden, "forbidden"},
+		{http.StatusNotFound, "not_found"},
+		{http.StatusTooManyRequests, "rate_limited"},
+	}
+	for _, method := range methods {
+		for _, status := range statuses {
+			t.Run(method.name+"/"+status.code, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-Request-Id", "req-test")
+					w.WriteHeader(status.status)
+					_, _ = w.Write([]byte(`{"kind":"error","code":"` + status.code + `","message":"denied"}`))
+				}))
+				defer server.Close()
+				client := newTestClient(t, server, "")
+				err := method.call(context.Background(), client)
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) {
+					t.Fatalf("expected *APIError, got %T: %v", err, err)
+				}
+				if apiErr.StatusCode != status.status || apiErr.Code != status.code ||
+					apiErr.Message != "denied" || apiErr.RequestID != "req-test" {
+					t.Fatalf("unexpected APIError: %+v", apiErr)
+				}
+				if !IsAPIError(err) {
+					t.Fatal("IsAPIError = false")
+				}
+			})
+		}
+	}
+}
+
+func TestEventsRequestUsesTypeKeyAndOmitsEmptyFilters(t *testing.T) {
+	bodyCh := make(chan map[string]json.RawMessage, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/contracts/events" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		var decoded map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&decoded); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		bodyCh <- decoded
+		writeEnvelope(t, w, "events", []map[string]any{})
+	}))
+	defer server.Close()
+
+	client := newTestClient(t, server, "")
+	events, err := client.Events(context.Background(), EventsRequest{
+		Fixture: []any{},
+		Topic:   stringPtr("transfer"),
+		Type:    stringPtr("contract"),
+	})
+	if err != nil {
+		t.Fatalf("Events: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("unexpected events: %+v", events)
+	}
+	body := <-bodyCh
+	if string(body["type"]) != `"contract"` {
+		t.Fatalf("type = %s", body["type"])
+	}
+	if string(body["topic"]) != `"transfer"` {
+		t.Fatalf("topic = %s", body["topic"])
+	}
+	for _, omitted := range []string{"event_type", "contract", "limit"} {
+		if _, ok := body[omitted]; ok {
+			t.Fatalf("empty filter %q should be omitted: %v", omitted, body)
+		}
+	}
+}
+
+func TestListQueryEncodesCursorAndLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/jobs" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		query := r.URL.Query()
+		if query.Get("limit") != "25" || query.Get("cursor") != "a+b/c=" {
+			t.Fatalf("unexpected query: %s", r.URL.RawQuery)
+		}
+		if !strings.Contains(r.URL.RawQuery, "cursor=a%2Bb%2Fc%3D") {
+			t.Fatalf("cursor not URL-encoded: %s", r.URL.RawQuery)
+		}
+		writeEnvelope(t, w, "jobs", map[string]any{
+			"items": []map[string]any{}, "count": 0, "has_more": false, "next_cursor": nil,
 		})
+	}))
+	defer server.Close()
+
+	client := newTestClient(t, server, "")
+	page, err := client.ListJobs(context.Background(), PageQuery{Limit: 25, Cursor: "a+b/c="})
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	if page.Count != 0 || page.HasMore || page.NextCursor != nil || len(page.Items) != 0 {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+}
+
+func TestNewEndpointOversizedResponseIsRejected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeEnvelope(t, w, "keys", map[string]any{
+			"items": []map[string]any{{
+				"id": "key-1", "role": "admin", "label": strings.Repeat("x", 256),
+				"revoked": false, "last_used_at": nil, "expires_at": nil,
+			}},
+			"count": 1, "has_more": false, "next_cursor": nil,
+		})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(Options{BaseURL: server.URL, MaxResponseBytes: 64})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = client.ListKeys(context.Background(), PageQuery{})
+	var tooLarge *ResponseTooLargeError
+	if !errors.As(err, &tooLarge) {
+		t.Fatalf("expected *ResponseTooLargeError, got %T: %v", err, err)
+	}
+	if tooLarge.Limit != 64 || !IsResponseTooLarge(err) {
+		t.Fatalf("unexpected error: %+v", tooLarge)
 	}
 }
