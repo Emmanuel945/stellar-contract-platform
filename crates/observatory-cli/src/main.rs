@@ -10,9 +10,62 @@
 //! * `7` verification mismatch
 //! * `8` verification was inconclusive
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static REPORT_OUTPUT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Route primary report output either to an in-memory buffer (when `--output`
+/// is active) or to stdout. Diagnostics never pass through here.
+fn write_report(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    REPORT_OUTPUT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(buffer) = slot.as_mut() {
+            let _ = buffer.write_fmt(args);
+        } else {
+            let _ = std::io::stdout().write_fmt(args);
+        }
+    });
+}
+
+fn write_report_bytes(bytes: &[u8]) {
+    use std::io::Write;
+    REPORT_OUTPUT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(buffer) = slot.as_mut() {
+            let _ = buffer.write_all(bytes);
+        } else {
+            let _ = std::io::stdout().write_all(bytes);
+        }
+    });
+}
+
+fn begin_report_capture() {
+    REPORT_OUTPUT.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+fn take_report_capture() -> Option<Vec<u8>> {
+    REPORT_OUTPUT.with(|slot| slot.borrow_mut().take())
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        $crate::write_report(format_args!($($arg)*));
+    }};
+}
+
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        $crate::write_report(format_args!($($arg)*));
+        $crate::write_report(format_args!("\n"));
+    }};
+}
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
@@ -69,6 +122,10 @@ struct Cli {
     #[arg(short, long, global = true)]
     quiet: bool,
 
+    /// Write the primary command report atomically to FILE instead of stdout.
+    #[arg(long, global = true, value_name = "FILE")]
+    output: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -88,6 +145,12 @@ enum Command {
         /// Baseline suppression file (`.json`, `.yml`/`.yaml`, or `.toml`).
         #[arg(long, value_name = "FILE", requires = "security")]
         baseline: Option<PathBuf>,
+        /// Run only the listed audit rules (repeatable; requires `--security`).
+        #[arg(long = "rule", value_name = "ID", requires = "security")]
+        rule: Vec<String>,
+        /// Skip the listed audit rules (repeatable; requires `--security`).
+        #[arg(long = "ignore-rule", value_name = "ID", requires = "security")]
+        ignore_rule: Vec<String>,
     },
     /// Inspect the contract specification embedded in a WASM artifact.
     Spec {
@@ -140,16 +203,26 @@ enum Command {
     },
     /// Diff two contract interfaces.
     Diff {
-        /// Baseline contract WASM, or `-` to read from stdin.
+        /// Baseline contract WASM or canonical interface JSON, or `-` to read from stdin.
         old: PathBuf,
-        /// Updated contract WASM, or `-` to read from stdin (not both).
+        /// Updated contract WASM or canonical interface JSON, or `-` to read from stdin (not both).
         new: PathBuf,
+        /// Explicit input format for the baseline (overrides format detection by extension).
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        old_format: Option<DiffInputFormatArg>,
+        /// Explicit input format for the updated side (overrides format detection by extension).
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        new_format: Option<DiffInputFormatArg>,
         /// Render the diff as Markdown (human mode only).
         #[arg(long)]
         markdown: bool,
         /// Versioned allowlist file of acknowledged changes (`.json`, `.yml`/`.yaml`, or `.toml`).
         #[arg(long, value_name = "FILE")]
         allowlist: Option<PathBuf>,
+        /// Show only breaking changes in human/Markdown output; JSON keeps the
+        /// full summary and filters `changes` to breaking entries.
+        #[arg(long)]
+        breaking_only: bool,
     },
     /// Assess compatibility of two contract interfaces.
     Compat {
@@ -168,6 +241,9 @@ enum Command {
     Fingerprint {
         /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
+        /// Print per-component digests (artifact, contract spec, canonical interface).
+        #[arg(long)]
+        explain: bool,
     },
     /// Inspect a deployed contract using an RPC fixture or live endpoint.
     #[command(subcommand)]
@@ -496,6 +572,23 @@ impl From<FormatArg> for OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum DiffInputFormatArg {
+    /// A compiled contract WASM artifact.
+    Wasm,
+    /// A canonical contract interface JSON document.
+    Json,
+}
+
+impl From<DiffInputFormatArg> for InterfaceInputFormat {
+    fn from(value: DiffInputFormatArg) -> Self {
+        match value {
+            DiffInputFormatArg::Wasm => InterfaceInputFormat::Wasm,
+            DiffInputFormatArg::Json => InterfaceInputFormat::Json,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum SbomFormatArg {
     /// Minimal `observatory-sbom/1` document.
     Observatory,
@@ -680,16 +773,41 @@ fn main() -> ExitCode {
     } else {
         cli.format.into()
     };
+    if cli.output.is_some() {
+        begin_report_capture();
+    }
     match run(&cli, format, junit) {
-        Ok(code) => ExitCode::from(code.code()),
+        Ok(code) => {
+            if let Some(path) = &cli.output {
+                let buffered = take_report_capture().unwrap_or_default();
+                if let Err(error) = write_output_atomically(path, &buffered) {
+                    emit_error_to(format, &error, true);
+                    return ExitCode::from(error.exit_code().code());
+                }
+            }
+            ExitCode::from(code.code())
+        }
         Err(error) => {
-            emit_error(format, &error);
+            let _ = take_report_capture();
+            if cli.output.is_some() {
+                emit_error_to(format, &error, true);
+            } else {
+                emit_error(format, &error);
+            }
             ExitCode::from(error.exit_code().code())
         }
     }
 }
 
 fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> {
+    if let Some(path) = &cli.output {
+        if matches!(&cli.command, Command::Api(ApiCommand::Serve { .. })) {
+            return Err(ObservatoryError::invalid(
+                "`--output` is not supported for `api serve`",
+            ));
+        }
+        validate_output_path(path)?;
+    }
     if cli.compact && format != OutputFormat::Json {
         return Err(ObservatoryError::invalid(
             "--compact requires JSON output (`--json` or `--format json`)",
@@ -728,16 +846,28 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             security,
             dump_section,
             baseline,
+            rule,
+            ignore_rule,
         } => {
             let bytes = load_wasm_input(wasm)?;
             let report = observatory_wasm::inspect(&bytes)?;
             let interface = ContractInterface::from_wasm(&bytes).ok();
-            let mut audit = observatory_audit::audit_artifact_with_config(&report, &project.audit)?;
+            let rule_filter = observatory_audit::RuleFilter {
+                include: rule.clone(),
+                ignore: ignore_rule.clone(),
+            };
+            let (audit_config, filter_metadata) = if rule_filter.is_empty() {
+                (project.audit.clone(), None)
+            } else {
+                let (config, metadata) = project.audit.resolve_rule_filter(&rule_filter)?;
+                (config, Some(metadata))
+            };
+            let mut audit = observatory_audit::audit_artifact_with_config(&report, &audit_config)?;
             if *security {
                 if let Some(interface) = &interface {
                     audit = audit.merge(observatory_audit::audit_interface_with_config(
                         interface,
-                        &project.audit,
+                        &audit_config,
                     )?);
                 }
             }
@@ -758,6 +888,9 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                         audit = comparison.report;
                     }
                 }
+            }
+            if let Some(metadata) = filter_metadata {
+                audit = audit.with_rule_filter(metadata);
             }
             if format == OutputFormat::Sarif {
                 let document = observatory_audit::to_sarif(&audit);
@@ -917,8 +1050,11 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
         Command::Diff {
             old,
             new,
+            old_format,
+            new_format,
             markdown,
             allowlist,
+            breaking_only,
         } => {
             // Validate the allowlist before any WASM parsing work.
             let allowlist = match allowlist {
@@ -930,16 +1066,32 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 None => None,
             };
             reject_two_stdin(old, new)?;
-            let old_interface = load_interface(old)?;
-            let new_interface = load_interface(new)?;
+            let old_interface =
+                load_interface_with_format(old, old_format.map(InterfaceInputFormat::from))?;
+            let new_interface =
+                load_interface_with_format(new, new_format.map(InterfaceInputFormat::from))?;
             let mut result = diff(&old_interface, &new_interface);
             if let Some(allowlist) = &allowlist {
                 result.apply_allowlist(allowlist, &observatory_diff::current_utc_date())?;
             }
-            if *markdown && format == OutputFormat::Human {
-                print!("{}", observatory_diff::render_markdown(&result));
+            let filtered;
+            let view = if *breaking_only {
+                filtered = result.breaking_only();
+                &filtered
             } else {
-                emit(format, cli.compact, "diff", &result, || print_diff(&result))?;
+                &result
+            };
+            if *markdown && format == OutputFormat::Human {
+                if *breaking_only {
+                    print!(
+                        "{}",
+                        observatory_diff::render_markdown_breaking_only(&result)
+                    );
+                } else {
+                    print!("{}", observatory_diff::render_markdown(&result));
+                }
+            } else {
+                emit(format, cli.compact, "diff", view, || print_diff(view))?;
             }
             Ok(ObservatoryExit::Success)
         }
@@ -950,24 +1102,40 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             policy_file,
         } => {
             reject_two_stdin(old, new)?;
-            let policy = if let Some(path) = policy_file {
-                observatory_platform::load_policy(path)?
-            } else {
-                match policy.as_deref() {
-                    Some("strict") => observatory_platform::CompatibilityPolicy::strict(),
-                    Some("lenient") => observatory_platform::CompatibilityPolicy::lenient(),
-                    Some("additive") => observatory_platform::CompatibilityPolicy::additive(),
-                    Some(other) => {
+            let (policy, policy_source) = if let Some(path) = policy_file {
+                (
+                    observatory_platform::load_policy(path)?,
+                    path.display().to_string(),
+                )
+            } else if let Some(name) = policy.as_deref() {
+                let policy = match name {
+                    "strict" => observatory_platform::CompatibilityPolicy::strict(),
+                    "lenient" => observatory_platform::CompatibilityPolicy::lenient(),
+                    "additive" => observatory_platform::CompatibilityPolicy::additive(),
+                    other => {
                         return Err(ObservatoryError::invalid(format!(
                             "unknown policy `{other}`; expected strict, lenient, or additive"
                         )))
                     }
-                    None => project.compatibility_policy_for(cli.profile.as_deref())?,
-                }
+                };
+                (policy, format!("preset:{name}"))
+            } else {
+                let selected_profile = project.selected_profile(cli.profile.as_deref())?;
+                let profile_name = cli.profile.as_deref().or(project.profile.as_deref());
+                let policy = project.compatibility_policy_for(cli.profile.as_deref())?;
+                let source = if selected_profile.is_some_and(|profile| profile.policy.is_some()) {
+                    profile_name.unwrap_or("profile").to_string()
+                } else if let Some(path) = &config_path {
+                    path.display().to_string()
+                } else {
+                    "default".to_string()
+                };
+                (policy, source)
             };
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
-            let assessment = assess(&old_interface, &new_interface, policy);
+            let assessment =
+                assess(&old_interface, &new_interface, policy).with_policy_source(policy_source);
             emit(format, cli.compact, "compat", &assessment, || {
                 print_compat(&assessment)
             })?;
@@ -976,28 +1144,65 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 _ => ObservatoryExit::Success,
             })
         }
-        Command::Fingerprint { wasm } => {
+        Command::Fingerprint { wasm, explain } => {
             // Hash by streaming so large artifacts are not buffered whole. The
             // interface fingerprint still needs the bytes; when the artifact
             // exceeds the load bound it is simply omitted. Stdin is read once.
-            let (artifact, loaded) = if is_stdin(wasm) {
+            let (artifact, artifact_size, loaded) = if is_stdin(wasm) {
                 let bytes = load_wasm_input(wasm)?;
-                (observatory_wasm::artifact_fingerprint(&bytes), Some(bytes))
+                let size = bytes.len() as u64;
+                (
+                    observatory_wasm::artifact_fingerprint(&bytes),
+                    size,
+                    Some(bytes),
+                )
             } else {
                 let artifact = observatory_wasm::artifact_fingerprint_file(wasm)?;
-                (artifact, observatory_wasm::load_file(wasm).ok())
+                let size = std::fs::metadata(wasm).map(|metadata| metadata.len())?;
+                (artifact, size, observatory_wasm::load_file(wasm).ok())
             };
-            let interface = match loaded {
-                Some(bytes) => ContractInterface::from_wasm(&bytes)
+            let spec = match &loaded {
+                Some(bytes) => observatory_wasm::contract_spec_fingerprint(bytes)?,
+                None => None,
+            };
+            let interface_details = match &loaded {
+                Some(bytes) => ContractInterface::from_wasm(bytes)
                     .ok()
-                    .map(|interface| interface.fingerprint())
+                    .map(|interface| interface.fingerprint_details())
                     .transpose()?,
                 None => None,
             };
-            let payload = serde_json::json!({
-                "artifact_sha256": artifact,
+            let interface = interface_details
+                .as_ref()
+                .map(|details| details.sha256.clone());
+            let mut payload = serde_json::json!({
+                "algorithm": observatory_wasm::FingerprintAlgorithm::Sha256.as_str(),
+                "version": observatory_wasm::FINGERPRINT_VERSION,
+                "artifact_sha256": artifact.clone(),
                 "interface_sha256": interface,
             });
+            if *explain {
+                let components = serde_json::json!([
+                    {
+                        "name": "artifact",
+                        "size_bytes": artifact_size,
+                        "sha256": artifact,
+                    },
+                    {
+                        "name": "contract_spec",
+                        "size_bytes": spec.as_ref().map(|item| item.size_bytes as u64),
+                        "sha256": spec.as_ref().map(|item| item.sha256.clone()),
+                    },
+                    {
+                        "name": "canonical_interface",
+                        "size_bytes": interface_details
+                            .as_ref()
+                            .map(|item| item.size_bytes as u64),
+                        "sha256": interface_details.as_ref().map(|item| item.sha256.clone()),
+                    },
+                ]);
+                payload["components"] = components;
+            }
             emit(format, cli.compact, "fingerprint", &payload, || {
                 print_fingerprint(&payload)
             })?;
@@ -1113,10 +1318,13 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 rpc_url.as_deref(),
                 &network,
             )?;
-            let (result, deployed_interface) =
+            let (mut result, deployed_interface) =
                 observatory_verify::verify_interface_with_deployed_code(
                     &bytes, &client, contract, &network,
                 )?;
+            if let Some(compatibility) = result.compatibility.take() {
+                result.compatibility = Some(compatibility.with_policy_source("default"));
+            }
             emit(format, cli.compact, "verify.interface", &result, || {
                 print_interface_verification(&result);
             })?;
@@ -1406,8 +1614,10 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     .webhook_store_path()
                     .map(std::path::Path::to_path_buf),
                 key_store_path: project.key_store_path().map(std::path::Path::to_path_buf),
+                job_store_path: project.job_store_path().map(std::path::Path::to_path_buf),
                 trusted_proxies: project.trusted_proxies(),
                 security_headers: project.security_headers(),
+                audit_log: project.audit_log(),
             };
             let webhooks = match &config.webhook_store_path {
                 Some(path) => observatory_platform::WebhookStore::open(path)?,
@@ -1417,7 +1627,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 Some(path) => Box::new(observatory_platform::FileKeyStore::open(path)?),
                 None => Box::new(observatory_platform::ApiKeyStore::new()),
             };
-            let api = observatory_api::Api::with_stores(config, key_store, webhooks);
+            let api = observatory_api::Api::open(config, key_store, webhooks)?;
             for spec in keys {
                 let (role, plaintext) = spec.split_once(':').ok_or_else(|| {
                     ObservatoryError::invalid(format!("--key must be ROLE:KEY, got `{spec}`"))
@@ -1482,7 +1692,9 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
         Command::Completions { shell } => {
             let mut command = Cli::command();
             let name = command.get_name().to_string();
-            clap_complete::generate(*shell, &mut command, name, &mut std::io::stdout());
+            let mut buffer = Vec::new();
+            clap_complete::generate(*shell, &mut command, name, &mut buffer);
+            write_report_bytes(&buffer);
             Ok(ObservatoryExit::Success)
         }
     }
@@ -1572,6 +1784,57 @@ fn reject_two_stdin(old: &Path, new: &Path) -> Result<()> {
 fn load_interface(path: &Path) -> Result<ContractInterface> {
     let bytes = load_wasm_input(path)?;
     ContractInterface::from_wasm(&bytes)
+}
+
+enum InterfaceInputFormat {
+    Wasm,
+    Json,
+}
+
+/// Detect the interface input format from the explicit override, or from the
+/// `.json` extension when no override is provided. Stdin defaults to WASM.
+fn interface_input_format(
+    path: &Path,
+    explicit: Option<InterfaceInputFormat>,
+) -> InterfaceInputFormat {
+    if let Some(format) = explicit {
+        return format;
+    }
+    let is_json = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+    if is_json {
+        InterfaceInputFormat::Json
+    } else {
+        InterfaceInputFormat::Wasm
+    }
+}
+
+fn load_interface_with_format(
+    path: &Path,
+    explicit: Option<InterfaceInputFormat>,
+) -> Result<ContractInterface> {
+    let format = interface_input_format(path, explicit);
+    match format {
+        InterfaceInputFormat::Wasm => load_interface(path),
+        InterfaceInputFormat::Json => {
+            let bytes = if is_stdin(path) {
+                observatory_core::limits::read_bounded(
+                    std::io::stdin().lock(),
+                    MAX_WASM_BYTES,
+                    "stdin (`-`)",
+                )?
+            } else {
+                std::fs::read(path).map_err(|error| {
+                    ObservatoryError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("cannot read `{}`: {error}", path.display()),
+                    ))
+                })?
+            };
+            ContractInterface::from_json(&bytes)
+        }
+    }
 }
 
 fn rpc_transport_description() -> &'static str {
@@ -1967,15 +2230,133 @@ fn emit<T: Serialize>(
 }
 
 fn emit_error(format: OutputFormat, error: &ObservatoryError) {
+    emit_error_to(format, error, false);
+}
+
+fn emit_error_to(format: OutputFormat, error: &ObservatoryError, to_stderr: bool) {
     match format {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                ErrorReport::from_error(error).to_json().unwrap_or_default()
-            );
+            let rendered = ErrorReport::from_error(error).to_json().unwrap_or_default();
+            if to_stderr {
+                eprintln!("{rendered}");
+            } else {
+                println!("{rendered}");
+            }
         }
         OutputFormat::Human | OutputFormat::Sarif => eprintln!("error: {error}"),
     }
+}
+
+/// Validate a `--output` target before doing any work. Rejects directories,
+/// symlinks (to avoid following them unexpectedly), and paths without a file
+/// name.
+fn validate_output_path(path: &Path) -> Result<()> {
+    if path.file_name().is_none() {
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("output path `{}` does not name a file", path.display()),
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(ObservatoryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("output path `{}` is a directory", path.display()),
+            )));
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(ObservatoryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "output path `{}` is a symbolic link; refusing to write through it",
+                    path.display()
+                ),
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ObservatoryError::Io(std::io::Error::new(
+                error.kind(),
+                format!("cannot inspect output path `{}`: {error}", path.display()),
+            )));
+        }
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match std::fs::metadata(parent) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(ObservatoryError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("output directory `{}` is not a directory", parent.display()),
+                )));
+            }
+            Err(error) => {
+                return Err(ObservatoryError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "output directory `{}` is unavailable: {error}",
+                        parent.display()
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path`: stream to a unique temporary file in the
+/// target directory, then rename into place. Any failure removes the temporary
+/// file and leaves an existing target untouched.
+fn write_output_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    validate_output_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().map_or_else(
+        || "output".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.flush()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot write output `{}`: {error}", path.display()),
+        )));
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot replace output `{}`: {error}", path.display()),
+        )));
+    }
+    Ok(())
 }
 
 /// Report a non-fatal failure on stderr without disturbing the JSON report on
@@ -2225,6 +2606,37 @@ fn print_inspect(payload: &serde_json::Value) {
             "absent"
         }
     );
+    if let Some(imports) = wasm["imports"]
+        .as_array()
+        .filter(|entries| !entries.is_empty())
+    {
+        println!("imports:");
+        for import in imports {
+            let module = import["module"].as_str().unwrap_or_default();
+            let name = import["name"].as_str().unwrap_or_default();
+            let kind = import["kind"].as_str().unwrap_or_default();
+            let signature = import
+                .get("signature")
+                .and_then(format_wasm_signature)
+                .unwrap_or_default();
+            println!("  import {kind} {module}.{name}{signature}");
+        }
+    }
+    if let Some(exports) = wasm["exports"]
+        .as_array()
+        .filter(|entries| !entries.is_empty())
+    {
+        println!("exports:");
+        for export in exports {
+            let name = export["name"].as_str().unwrap_or_default();
+            let kind = export["kind"].as_str().unwrap_or_default();
+            let signature = export
+                .get("signature")
+                .and_then(format_wasm_signature)
+                .unwrap_or_default();
+            println!("  export {kind} {name}{signature}");
+        }
+    }
     if let Some(audit) = payload.get("audit").filter(|value| !value.is_null()) {
         let suppressed = audit["suppressed"].as_u64().unwrap_or(0);
         let baselined = audit["baselined_findings"].as_array().map_or(0, Vec::len);
@@ -2282,6 +2694,26 @@ fn print_inspect(payload: &serde_json::Value) {
             println!("custom section `{name}`: absent");
         }
     }
+}
+
+fn format_wasm_signature(signature: &serde_json::Value) -> Option<String> {
+    let params = signature.get("params")?.as_array()?;
+    let results = signature.get("results")?.as_array()?;
+    let params = params
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let results = results
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    let results = if results.is_empty() {
+        "()".to_string()
+    } else {
+        results.join(", ")
+    };
+    Some(format!("({params}) -> {results}"))
 }
 
 fn print_spec(spec: &observatory_spec::ContractSpec, summary: &observatory_spec::SpecReport) {
@@ -2416,6 +2848,9 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
         CompatibilityStatus::Unknown => "unknown",
     };
     println!("status: {status}");
+    if let Some(source) = &assessment.policy_source {
+        println!("policy_source: {source}");
+    }
     for reason in &assessment.reasons {
         println!(
             "  {} {}",
@@ -2426,9 +2861,33 @@ fn print_compat(assessment: &observatory_compat::CompatibilityAssessment) {
 }
 
 fn print_fingerprint(payload: &serde_json::Value) {
+    println!(
+        "algorithm: {}",
+        payload["algorithm"]
+            .as_str()
+            .unwrap_or_else(|| observatory_wasm::FingerprintAlgorithm::Sha256.as_str())
+    );
+    println!(
+        "version: {}",
+        payload["version"]
+            .as_u64()
+            .unwrap_or(u64::from(observatory_wasm::FINGERPRINT_VERSION))
+    );
     println!("artifact_sha256: {}", payload["artifact_sha256"]);
     if let Some(interface) = payload["interface_sha256"].as_str() {
         println!("interface_sha256: {interface}");
+    }
+    if let Some(components) = payload["components"].as_array() {
+        println!("components:");
+        for component in components {
+            let name = component["name"].as_str().unwrap_or("<unknown>");
+            let size = component["size_bytes"].as_u64().map_or_else(
+                || "<unavailable>".to_string(),
+                |bytes| format!("{bytes} bytes"),
+            );
+            let digest = component["sha256"].as_str().unwrap_or("<none>");
+            println!("  {name}: {size} sha256={digest}");
+        }
     }
 }
 

@@ -32,7 +32,7 @@ use observatory_diff::InterfaceDiff;
 use observatory_interface::ContractInterface;
 use observatory_output::Report;
 use observatory_spec::{ContractSpec, SpecReport};
-use observatory_wasm::WasmReport;
+use observatory_wasm::{FingerprintAlgorithm, WasmReport, FINGERPRINT_VERSION};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -464,10 +464,20 @@ pub struct SpecResponse {
 /// Fingerprint response.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FingerprintResponse {
+    /// Hash algorithm used for the digests.
+    #[serde(default)]
+    pub algorithm: FingerprintAlgorithm,
+    /// Version of the fingerprint input definition.
+    #[serde(default = "default_fingerprint_version")]
+    pub version: u32,
     /// Artifact SHA-256.
     pub artifact_sha256: String,
     /// Canonical interface SHA-256, when a specification is present.
     pub interface_sha256: Option<String>,
+}
+
+fn default_fingerprint_version() -> u32 {
+    FINGERPRINT_VERSION
 }
 
 /// Role assigned to an API key.
@@ -605,7 +615,7 @@ pub enum JobState {
     Succeeded,
     /// Failed permanently.
     Failed,
-    /// Cancelled before starting.
+    /// Cancelled while queued or running.
     Cancelled,
 }
 
@@ -1193,7 +1203,7 @@ impl Client {
         self.get("job", &path)
     }
 
-    /// Cancel a queued job.
+    /// Cancel a queued or running job.
     ///
     /// Errors map to [`ClientError::Api`] for 401, 403, 429, and validation
     /// failures.

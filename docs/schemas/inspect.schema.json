@@ -80,8 +80,31 @@
                 }
               }
             },
-            "imports": { "type": "array", "items": { "type": "object" } },
-            "exports": { "type": "array", "items": { "type": "object" } },
+            "imports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["module", "name", "kind"],
+                "properties": {
+                  "module": { "type": "string" },
+                  "name": { "type": "string" },
+                  "kind": { "type": "string" },
+                  "signature": { "$ref": "#/$defs/function_signature" }
+                }
+              }
+            },
+            "exports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name", "kind"],
+                "properties": {
+                  "name": { "type": "string" },
+                  "kind": { "type": "string" },
+                  "signature": { "$ref": "#/$defs/function_signature" }
+                }
+              }
+            },
             "custom_sections": { "type": "array", "items": { "type": "object" } },
             "producers": {
               "type": ["object", "null"],
@@ -201,6 +224,17 @@
             "hex": { "type": ["string", "null"] }
           }
         }
+      }
+    }
+  },
+  "$defs": {
+    "function_signature": {
+      "type": "object",
+      "description": "Resolved Wasm function signature using value type names.",
+      "required": ["params", "results"],
+      "properties": {
+        "params": { "type": "array", "items": { "type": "string" } },
+        "results": { "type": "array", "items": { "type": "string" } }
       }
     }
   }

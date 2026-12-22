@@ -345,6 +345,7 @@ mod tests {
                             "type_removed": "breaking",
                             "type_renamed": "breaking",
                             "type_changed": "breaking",
+                            "enum_case_added": "breaking",
                             "event_added": "note",
                             "event_removed": "breaking",
                             "event_renamed": "breaking",
@@ -358,6 +359,8 @@ mod tests {
             (
                 "fingerprint",
                 serde_json::json!({
+                    "algorithm": "sha256",
+                    "version": 1,
                     "artifact_sha256": "a".repeat(64),
                     "interface_sha256": null,
                 }),
@@ -616,5 +619,32 @@ mod tests {
 
         let wrong_kind = serde_json::to_value(report("diff", Payload { answer: 1 })).unwrap();
         assert!(!validator.is_valid(&wrong_kind));
+    }
+
+    #[test]
+    fn fingerprint_schema_requires_algorithm_and_version() {
+        let schema = schema("fingerprint");
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let valid = serde_json::to_value(report(
+            "fingerprint",
+            serde_json::json!({
+                "algorithm": "sha256",
+                "version": 1,
+                "artifact_sha256": "a".repeat(64),
+                "interface_sha256": null,
+            }),
+        ))
+        .unwrap();
+        assert!(validator.is_valid(&valid));
+
+        let missing_metadata = serde_json::to_value(report(
+            "fingerprint",
+            serde_json::json!({
+                "artifact_sha256": "a".repeat(64),
+                "interface_sha256": null,
+            }),
+        ))
+        .unwrap();
+        assert!(!validator.is_valid(&missing_metadata));
     }
 }

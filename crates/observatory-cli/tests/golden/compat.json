@@ -23,6 +23,7 @@
     },
     "policy": {
       "rules": {
+        "enum_case_added": "breaking",
         "event_added": "note",
         "event_changed": "breaking",
         "event_removed": "breaking",
@@ -37,6 +38,7 @@
         "type_renamed": "breaking"
       }
     },
+    "policy_source": "default",
     "reasons": [
       {
         "breaking": true,

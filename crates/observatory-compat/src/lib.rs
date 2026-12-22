@@ -16,6 +16,7 @@
 //! | Removing a type | incompatible |
 //! | Renaming a type (identical shape) | incompatible |
 //! | Changing a type definition | incompatible |
+//! | Adding a case to an enum (or error enum) | incompatible |
 //! | Removing an event | incompatible |
 //! | Renaming an event (identical shape) | incompatible |
 //! | Changing an event | incompatible |
@@ -25,6 +26,11 @@
 //! Any of the removal/modification rules can be relaxed through
 //! [`CompatibilityPolicy`]. Relaxing a rule does not make the change disappear;
 //! it is reported as a non-breaking note.
+//!
+//! Adding an enum case is breaking by default: consumers that match enums
+//! exhaustively (or decode a closed set of cases) can break when a new case
+//! appears. It has its own `enum_case_added` rule so projects whose consumers
+//! tolerate new cases can relax it without relaxing other type changes.
 //!
 //! If the baseline interface is empty there is nothing to compare against, so
 //! the status is [`CompatibilityStatus::Unknown`] rather than a false verdict.
@@ -81,7 +87,9 @@ const LEGACY_FIELDS: [&str; 6] = [
     "event_change_is_breaking",
 ];
 
-const POLICY_FIELDS: [&str; 7] = [
+const OPTIONAL_LEGACY_FIELDS: [&str; 1] = ["enum_case_addition_is_breaking"];
+
+const POLICY_FIELDS: [&str; 8] = [
     "rules",
     "function_removal_is_breaking",
     "signature_change_is_breaking",
@@ -89,6 +97,7 @@ const POLICY_FIELDS: [&str; 7] = [
     "type_change_is_breaking",
     "event_removal_is_breaking",
     "event_change_is_breaking",
+    "enum_case_addition_is_breaking",
 ];
 
 /// Configuration of the compatibility rules.
@@ -123,7 +132,8 @@ impl Default for CompatibilityPolicy {
 
 impl CompatibilityPolicy {
     /// The default strict policy: removals, renames, and changes are breaking;
-    /// additions are notes.
+    /// additions are notes, except enum case additions, which are breaking by
+    /// default.
     #[must_use]
     pub fn strict() -> Self {
         let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
@@ -137,6 +147,7 @@ impl CompatibilityPolicy {
             ChangeKind::TypeRemoved,
             ChangeKind::TypeRenamed,
             ChangeKind::TypeChanged,
+            ChangeKind::EnumCaseAdded,
             ChangeKind::EventRemoved,
             ChangeKind::EventRenamed,
             ChangeKind::EventChanged,
@@ -148,11 +159,10 @@ impl CompatibilityPolicy {
 
     /// An additive-only policy.
     ///
-    /// Additions (new functions, types, and events) are compatible, while every
-    /// removal or modification of an existing public surface is breaking. This
-    /// is the evolution contract for consumers that can tolerate new surface
-    /// but not changed or removed surface; it is recorded as a distinct preset
-    /// even though its rule values currently match [`CompatibilityPolicy::strict`].
+    /// Additions (new functions, types, events, and enum cases) are compatible,
+    /// while every removal or modification of an existing public surface is
+    /// breaking. This is the evolution contract for consumers that can tolerate
+    /// new surface but not changed or removed surface.
     #[must_use]
     pub fn additive() -> Self {
         let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
@@ -224,6 +234,10 @@ impl CompatibilityPolicy {
                     breaking("type_removal_is_breaking")
                 }
                 ChangeKind::TypeChanged => breaking("type_change_is_breaking"),
+                ChangeKind::EnumCaseAdded => legacy
+                    .get("enum_case_addition_is_breaking")
+                    .copied()
+                    .unwrap_or_else(|| breaking("type_change_is_breaking")),
                 ChangeKind::EventRemoved | ChangeKind::EventRenamed => {
                     breaking("event_removal_is_breaking")
                 }
@@ -302,7 +316,9 @@ impl<'de> Deserialize<'de> for CompatibilityPolicy {
                         rules = Some(map.next_value()?);
                         continue;
                     }
-                    if !LEGACY_FIELDS.contains(&key.as_str()) {
+                    if !LEGACY_FIELDS.contains(&key.as_str())
+                        && !OPTIONAL_LEGACY_FIELDS.contains(&key.as_str())
+                    {
                         return Err(de::Error::custom(format!(
                             "unknown field `{key}`, expected one of {}",
                             POLICY_FIELDS
@@ -354,6 +370,12 @@ pub struct CompatibilityAssessment {
     pub status: CompatibilityStatus,
     /// The active policy.
     pub policy: CompatibilityPolicy,
+    /// Non-secret description of where the policy came from, when it was
+    /// resolved by a caller such as the CLI (for example `default`, a profile
+    /// name, or a policy file path). Library callers that construct a policy
+    /// directly leave this absent so serialized fixtures stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_source: Option<String>,
     /// Reasons that contributed to the verdict, deterministically ordered.
     pub reasons: Vec<CompatibilityReason>,
     /// The underlying diff.
@@ -365,6 +387,13 @@ impl CompatibilityAssessment {
     #[must_use]
     pub fn is_incompatible(&self) -> bool {
         self.status == CompatibilityStatus::Incompatible
+    }
+
+    /// Record a non-secret description of where the policy came from.
+    #[must_use]
+    pub fn with_policy_source(mut self, source: impl Into<String>) -> Self {
+        self.policy_source = Some(source.into());
+        self
     }
 }
 
@@ -381,6 +410,7 @@ pub fn assess(
         return CompatibilityAssessment {
             status: CompatibilityStatus::Unknown,
             policy,
+            policy_source: None,
             reasons: vec![CompatibilityReason {
                 breaking: false,
                 path: "interface".to_string(),
@@ -416,6 +446,7 @@ pub fn assess(
     CompatibilityAssessment {
         status,
         policy,
+        policy_source: None,
         reasons,
         diff,
     }
@@ -425,7 +456,9 @@ pub fn assess(
 mod tests {
     use super::*;
     use observatory_spec::normalize;
-    use observatory_testutil::spec::{spec_event, spec_event_with_doc, spec_function, spec_struct};
+    use observatory_testutil::spec::{
+        spec_enum, spec_error_enum, spec_event, spec_event_with_doc, spec_function, spec_struct,
+    };
     use stellar_xdr::{
         ScSpecEntry, ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef,
     };
@@ -480,6 +513,82 @@ mod tests {
     }
 
     #[test]
+    fn enum_case_addition_is_breaking_by_default() {
+        let old = interface(vec![spec_enum("Status", &[("Active", 0)])]);
+        let new = interface(vec![spec_enum("Status", &[("Active", 0), ("Paused", 1)])]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::default());
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+        assert!(assessment.diff.changes.iter().any(|change| {
+            change.kind == ChangeKind::EnumCaseAdded && change.path == "type::Status"
+        }));
+        assert!(assessment
+            .reasons
+            .iter()
+            .any(|reason| reason.breaking && reason.path == "type::Status"));
+    }
+
+    #[test]
+    fn error_enum_case_addition_is_breaking_by_default() {
+        let old = interface(vec![spec_error_enum("Error", &[("NotFound", 1)])]);
+        let new = interface(vec![spec_error_enum(
+            "Error",
+            &[("NotFound", 1), ("Unauthorized", 2)],
+        )]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::default());
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+        assert!(assessment
+            .diff
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::EnumCaseAdded));
+    }
+
+    #[test]
+    fn enum_case_addition_rule_only_affects_enum_case_additions() {
+        let old_enum = interface(vec![spec_enum("Status", &[("Active", 0)])]);
+        let added_case = interface(vec![spec_enum("Status", &[("Active", 0), ("Paused", 1)])]);
+        let policy = CompatibilityPolicy::strict()
+            .with_action(ChangeKind::EnumCaseAdded, ChangeAction::Note);
+        let assessment = assess(&old_enum, &added_case, policy.clone());
+        assert_eq!(assessment.status, CompatibilityStatus::Compatible);
+        assert!(assessment.reasons.iter().all(|reason| !reason.breaking));
+
+        let changed_value = interface(vec![spec_enum("Status", &[("Active", 1)])]);
+        let assessment = assess(&old_enum, &changed_value, policy.clone());
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+
+        let old_struct = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U32)])]);
+        let new_struct = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U64)])]);
+        let assessment = assess(&old_struct, &new_struct, policy);
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+    }
+
+    #[test]
+    fn additive_policy_accepts_enum_case_additions() {
+        let old = interface(vec![spec_enum("Status", &[("Active", 0)])]);
+        let new = interface(vec![spec_enum("Status", &[("Active", 0), ("Paused", 1)])]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::additive());
+        assert_eq!(assessment.status, CompatibilityStatus::Compatible);
+        assert!(assessment.reasons.iter().all(|reason| !reason.breaking));
+    }
+
+    #[test]
+    fn legacy_enum_case_flag_overrides_type_change_flag() {
+        let legacy = r#"{
+            "function_removal_is_breaking": true,
+            "signature_change_is_breaking": true,
+            "type_removal_is_breaking": true,
+            "type_change_is_breaking": true,
+            "event_removal_is_breaking": true,
+            "event_change_is_breaking": true,
+            "enum_case_addition_is_breaking": false
+        }"#;
+        let policy: CompatibilityPolicy = serde_json::from_str(legacy).unwrap();
+        assert!(!policy.is_breaking(ChangeKind::EnumCaseAdded));
+        assert!(policy.is_breaking(ChangeKind::TypeChanged));
+    }
+
+    #[test]
     fn documentation_only_event_change_is_compatible() {
         let params = &[(
             "amount",
@@ -518,6 +627,7 @@ mod tests {
             (TypeRemoved, true),
             (TypeRenamed, true),
             (TypeChanged, true),
+            (EnumCaseAdded, false),
             (EventRemoved, true),
             (EventRenamed, true),
             (EventChanged, true),
@@ -618,6 +728,23 @@ mod tests {
         let first = assess(&old, &new, CompatibilityPolicy::default());
         let second = assess(&old, &new, CompatibilityPolicy::default());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn assessment_omits_policy_source_without_caller_provenance() {
+        let old = interface(vec![spec_function("a", &[], None)]);
+        let new = interface(vec![spec_function("a", &[], None)]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::default());
+        assert_eq!(assessment.policy_source, None);
+        let value = serde_json::to_value(&assessment).unwrap();
+        assert!(value.get("policy_source").is_none(), "{value}");
+        let decoded: CompatibilityAssessment = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.policy_source, None);
+
+        let sourced = assessment.with_policy_source("default");
+        assert_eq!(sourced.policy_source.as_deref(), Some("default"));
+        let value = serde_json::to_value(&sourced).unwrap();
+        assert_eq!(value["policy_source"], "default");
     }
 
     #[test]
