@@ -1206,7 +1206,9 @@ impl Api {
                     .expect("job queue poisoned")
                     .cancel(&body.id, now_secs);
                 if !cancelled {
-                    return Err(ApiError::bad_request("job is not queued or does not exist"));
+                    return Err(ApiError::bad_request(
+                        "job is not queued or running, or does not exist",
+                    ));
                 }
                 self.record_audit(
                     actor.clone(),

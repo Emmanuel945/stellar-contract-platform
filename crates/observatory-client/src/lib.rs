@@ -605,7 +605,7 @@ pub enum JobState {
     Succeeded,
     /// Failed permanently.
     Failed,
-    /// Cancelled before starting.
+    /// Cancelled while queued or running.
     Cancelled,
 }
 
@@ -1193,7 +1193,7 @@ impl Client {
         self.get("job", &path)
     }
 
-    /// Cancel a queued job.
+    /// Cancel a queued or running job.
     ///
     /// Errors map to [`ClientError::Api`] for 401, 403, 429, and validation
     /// failures.

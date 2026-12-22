@@ -456,7 +456,7 @@ fn summary_for(path: &str) -> &'static str {
         "/api/v1/contracts/events" => "Query contract events from a fixture",
         "/api/v1/contracts/verify" => "Verify a local artifact against a deployment",
         "/api/v1/jobs" => "List, create, or read background jobs",
-        "/api/v1/jobs/cancel" => "Cancel a queued job",
+        "/api/v1/jobs/cancel" => "Cancel a queued or running job",
         "/api/v1/audit/events" => "Read the structured audit log",
         "/api/v1/keys" => "Create or list API keys",
         "/api/v1/keys/{id}" => "Revoke an API key",
