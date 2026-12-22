@@ -7,7 +7,7 @@ each change a default severity. It never claims compatibility; that is
 ## Change kinds
 
 Functions: `function_added`, `function_removed`, `function_changed`, `function_renamed`.
-Types: `type_added`, `type_removed`, `type_changed`, `type_renamed`.
+Types: `type_added`, `type_removed`, `type_changed`, `type_renamed`, `enum_case_added`.
 Events: `event_added`, `event_removed`, `event_changed`, `event_renamed`.
 
 ## Default severity rules
@@ -22,12 +22,22 @@ Events: `event_added`, `event_removed`, `event_changed`, `event_renamed`.
 | Type removed | breaking |
 | Type renamed (identical shape) | breaking |
 | Type definition changed | breaking |
+| Enum case added | breaking |
 | Type documentation only | informational |
 | Event added | non-breaking |
 | Event removed | breaking |
 | Event renamed (identical shape) | breaking |
 | Event definition changed | breaking |
 | Event documentation only | informational |
+
+## Enum case additions
+
+An enum or error enum change is reported as `enum_case_added` only when the
+change is purely additive: every existing case keeps its name and value in the
+same relative order, and one or more new cases are present. The change detail
+names the added cases and carries the old and new renderings. A changed case
+value, removed case, reordered cases, or a change that switches between enum
+and error enum remains `type_changed` with breaking severity.
 
 ## Determinism
 
