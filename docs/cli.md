@@ -141,6 +141,12 @@ document; see [compatibility.md](compatibility.md). The GitHub Action exposes
 Prints the artifact SHA-256 and, when a specification is present, the canonical
 interface fingerprint.
 
+`--explain` adds a stable per-component list with byte sizes and hex digests
+for `artifact`, `contract_spec` (raw `contractspecv0` payload), and
+`canonical_interface` (canonical interface JSON). The default fingerprint is
+unchanged. Component digests other than the artifact are informational; see
+[fingerprinting.md](fingerprinting.md#explain-mode---explain).
+
 ### `deployment inspect <CONTRACT_ID> [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
 
 Inspects a deployed contract. `--rpc-fixture` uses a deterministic RPC fixture.

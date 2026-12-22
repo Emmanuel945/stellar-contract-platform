@@ -18,11 +18,34 @@
         "artifact_sha256": { "$ref": "#/$defs/sha256" },
         "interface_sha256": {
           "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+        },
+        "components": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/component" }
         }
       }
     }
   },
   "$defs": {
-    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "size_bytes", "sha256"],
+      "properties": {
+        "name": {
+          "enum": ["artifact", "contract_spec", "canonical_interface"]
+        },
+        "size_bytes": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "sha256": {
+          "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+        }
+      }
+    }
   }
 }

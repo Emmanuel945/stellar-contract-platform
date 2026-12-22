@@ -898,6 +898,189 @@ fn fingerprint_is_sha256() {
 }
 
 #[test]
+fn fingerprint_explain_reports_same_default_and_stable_components() {
+    let module = module_with_spec(&contract_entries());
+    let file = write_temp(&module, ".wasm");
+    let path = file.path().to_str().unwrap();
+
+    let default_json: Value = serde_json::from_slice(
+        &binary()
+            .args(["fingerprint", path, "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(default_json["data"].get("components").is_none());
+
+    let first = binary()
+        .args(["fingerprint", path, "--explain", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let second = binary()
+        .args(["fingerprint", path, "--explain", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(first, second, "explain output must be reproducible");
+
+    let explained: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(
+        explained["data"]["artifact_sha256"],
+        default_json["data"]["artifact_sha256"]
+    );
+    assert_eq!(
+        explained["data"]["interface_sha256"],
+        default_json["data"]["interface_sha256"]
+    );
+
+    let components = explained["data"]["components"]
+        .as_array()
+        .expect("components array");
+    let names: Vec<_> = components
+        .iter()
+        .map(|component| component["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["artifact", "contract_spec", "canonical_interface"]
+    );
+
+    let spec_section = observatory_wasm::extract_custom_section(
+        &module,
+        observatory_wasm::CONTRACT_SPEC_SECTION,
+    )
+    .unwrap()
+    .expect("spec section");
+    let interface = observatory_interface::ContractInterface::from_wasm(&module).unwrap();
+    let canonical = interface.canonical_json().unwrap();
+
+    assert_eq!(components[0]["size_bytes"], module.len() as u64);
+    assert_eq!(
+        components[0]["sha256"],
+        default_json["data"]["artifact_sha256"]
+    );
+    assert_eq!(components[1]["size_bytes"], spec_section.len() as u64);
+    assert_eq!(
+        components[1]["sha256"],
+        observatory_wasm::artifact_fingerprint(&spec_section)
+    );
+    assert_eq!(components[2]["size_bytes"], canonical.len() as u64);
+    assert_eq!(components[2]["sha256"], interface.fingerprint().unwrap());
+    assert_eq!(
+        components[2]["sha256"],
+        default_json["data"]["interface_sha256"]
+    );
+
+    let default_text = String::from_utf8(
+        binary()
+            .args(["fingerprint", path])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let explain_text = String::from_utf8(
+        binary()
+            .args(["fingerprint", path, "--explain"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    for line in default_text.lines() {
+        assert!(explain_text.contains(line), "explain text missing `{line}`");
+    }
+    assert!(explain_text.contains("components:"));
+    for name in ["artifact", "contract_spec", "canonical_interface"] {
+        assert!(explain_text.contains(name), "explain text missing `{name}`");
+    }
+}
+
+#[test]
+fn fingerprint_explain_separates_code_only_and_spec_only_changes() {
+    let base = module_with_spec(&contract_entries());
+    let mut code_changed = base.clone();
+    code_changed.extend(observatory_testutil::custom_section(
+        "code",
+        &[0xde, 0xad, 0xbe, 0xef],
+    ));
+    let spec_changed = module_with_spec(&[
+        spec_function(
+            "transfer",
+            &[("to", ty_udt("Recipient")), ("amount", ScSpecTypeDef::U64)],
+            Some(ScSpecTypeDef::Bool),
+        ),
+        spec_struct("Recipient", &[("address", ScSpecTypeDef::Address)]),
+    ]);
+
+    let base_file = write_temp(&base, ".wasm");
+    let code_file = write_temp(&code_changed, ".wasm");
+    let spec_file = write_temp(&spec_changed, ".wasm");
+
+    let explain = |path: &std::path::Path| -> Value {
+        let output = binary()
+            .args([
+                "fingerprint",
+                path.to_str().unwrap(),
+                "--explain",
+                "--json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let component = |document: &Value, name: &str| -> Value {
+        document["data"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|component| component["name"].as_str() == Some(name))
+            .expect("component present")["sha256"]
+            .clone()
+    };
+
+    let base_doc = explain(base_file.path());
+    let code_doc = explain(code_file.path());
+    let spec_doc = explain(spec_file.path());
+
+    assert_ne!(
+        component(&base_doc, "artifact"),
+        component(&code_doc, "artifact")
+    );
+    assert_eq!(
+        component(&base_doc, "contract_spec"),
+        component(&code_doc, "contract_spec")
+    );
+    assert_eq!(
+        component(&base_doc, "canonical_interface"),
+        component(&code_doc, "canonical_interface")
+    );
+
+    assert_ne!(
+        component(&base_doc, "contract_spec"),
+        component(&spec_doc, "contract_spec")
+    );
+    assert_ne!(
+        component(&base_doc, "canonical_interface"),
+        component(&spec_doc, "canonical_interface")
+    );
+}
+
+#[test]
 fn diff_and_compat_report_breaking_change() {
     let old = write_temp(
         &module_with_spec(&[spec_function("a", &[], None), spec_function("b", &[], None)]),

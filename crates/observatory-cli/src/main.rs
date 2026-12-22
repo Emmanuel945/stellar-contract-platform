@@ -220,6 +220,9 @@ enum Command {
     Fingerprint {
         /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
+        /// Print per-component digests (artifact, contract spec, canonical interface).
+        #[arg(long)]
+        explain: bool,
     },
     /// Inspect a deployed contract using an RPC fixture or live endpoint.
     #[command(subcommand)]
@@ -1022,28 +1025,63 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 _ => ObservatoryExit::Success,
             })
         }
-        Command::Fingerprint { wasm } => {
+        Command::Fingerprint { wasm, explain } => {
             // Hash by streaming so large artifacts are not buffered whole. The
             // interface fingerprint still needs the bytes; when the artifact
             // exceeds the load bound it is simply omitted. Stdin is read once.
-            let (artifact, loaded) = if is_stdin(wasm) {
+            let (artifact, artifact_size, loaded) = if is_stdin(wasm) {
                 let bytes = load_wasm_input(wasm)?;
-                (observatory_wasm::artifact_fingerprint(&bytes), Some(bytes))
+                let size = bytes.len() as u64;
+                (
+                    observatory_wasm::artifact_fingerprint(&bytes),
+                    size,
+                    Some(bytes),
+                )
             } else {
                 let artifact = observatory_wasm::artifact_fingerprint_file(wasm)?;
-                (artifact, observatory_wasm::load_file(wasm).ok())
+                let size = std::fs::metadata(wasm).map(|metadata| metadata.len())?;
+                (artifact, size, observatory_wasm::load_file(wasm).ok())
             };
-            let interface = match loaded {
-                Some(bytes) => ContractInterface::from_wasm(&bytes)
+            let spec = match &loaded {
+                Some(bytes) => observatory_wasm::contract_spec_fingerprint(bytes)?,
+                None => None,
+            };
+            let interface_details = match &loaded {
+                Some(bytes) => ContractInterface::from_wasm(bytes)
                     .ok()
-                    .map(|interface| interface.fingerprint())
+                    .map(|interface| interface.fingerprint_details())
                     .transpose()?,
                 None => None,
             };
-            let payload = serde_json::json!({
-                "artifact_sha256": artifact,
+            let interface = interface_details
+                .as_ref()
+                .map(|details| details.sha256.clone());
+            let mut payload = serde_json::json!({
+                "artifact_sha256": artifact.clone(),
                 "interface_sha256": interface,
             });
+            if *explain {
+                let components = serde_json::json!([
+                    {
+                        "name": "artifact",
+                        "size_bytes": artifact_size,
+                        "sha256": artifact,
+                    },
+                    {
+                        "name": "contract_spec",
+                        "size_bytes": spec.as_ref().map(|item| item.size_bytes as u64),
+                        "sha256": spec.as_ref().map(|item| item.sha256.clone()),
+                    },
+                    {
+                        "name": "canonical_interface",
+                        "size_bytes": interface_details
+                            .as_ref()
+                            .map(|item| item.size_bytes as u64),
+                        "sha256": interface_details.as_ref().map(|item| item.sha256.clone()),
+                    },
+                ]);
+                payload["components"] = components;
+            }
             emit(format, cli.compact, "fingerprint", &payload, || {
                 print_fingerprint(&payload)
             })?;
@@ -2571,6 +2609,18 @@ fn print_fingerprint(payload: &serde_json::Value) {
     println!("artifact_sha256: {}", payload["artifact_sha256"]);
     if let Some(interface) = payload["interface_sha256"].as_str() {
         println!("interface_sha256: {interface}");
+    }
+    if let Some(components) = payload["components"].as_array() {
+        println!("components:");
+        for component in components {
+            let name = component["name"].as_str().unwrap_or("<unknown>");
+            let size = component["size_bytes"].as_u64().map_or_else(
+                || "<unavailable>".to_string(),
+                |bytes| format!("{bytes} bytes"),
+            );
+            let digest = component["sha256"].as_str().unwrap_or("<none>");
+            println!("  {name}: {size} sha256={digest}");
+        }
     }
 }
 

@@ -61,6 +61,15 @@ impl CanonicalizeOptions {
     }
 }
 
+/// Canonical interface digest and the size of the canonical JSON it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceFingerprint {
+    /// Canonical JSON byte size.
+    pub size_bytes: usize,
+    /// SHA-256 of the canonical JSON, lowercase hex.
+    pub sha256: String,
+}
+
 /// A canonical, order-independent view of a contract's public interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractInterface {
@@ -302,7 +311,26 @@ impl ContractInterface {
     /// The deterministic SHA-256 fingerprint with explicit canonicalization
     /// options.
     pub fn fingerprint_with(&self, options: CanonicalizeOptions) -> Result<String> {
-        Ok(sha256_hex(&self.canonical_json_with(options)?))
+        Ok(self.fingerprint_details_with(options)?.sha256)
+    }
+
+    /// The deterministic SHA-256 fingerprint and canonical JSON byte size.
+    pub fn fingerprint_details(&self) -> Result<InterfaceFingerprint> {
+        self.fingerprint_details_with(CanonicalizeOptions::standard())
+    }
+
+    /// The deterministic SHA-256 fingerprint and canonical JSON byte size with
+    /// explicit canonicalization options.
+    pub fn fingerprint_details_with(
+        &self,
+        options: CanonicalizeOptions,
+    ) -> Result<InterfaceFingerprint> {
+        let canonical = self.canonical_json_with(options)?;
+        let size_bytes = canonical.len();
+        Ok(InterfaceFingerprint {
+            size_bytes,
+            sha256: sha256_hex(&canonical),
+        })
     }
 
     /// Reconstruct a normalized specification for validation or summarization.
