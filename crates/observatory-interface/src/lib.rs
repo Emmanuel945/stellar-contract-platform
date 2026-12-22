@@ -63,6 +63,7 @@ impl CanonicalizeOptions {
 
 /// A canonical, order-independent view of a contract's public interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractInterface {
     /// Schema version of this representation.
     pub schema_version: String,
@@ -109,6 +110,31 @@ impl ContractInterface {
         Ok(ContractInterface::from_spec(observatory_spec::parse(
             bytes,
         )?))
+    }
+
+    /// Parse and validate a canonical interface JSON document.
+    ///
+    /// The document must be a JSON object matching the interface model with a
+    /// supported `schema_version`. On success the interface is canonicalized so
+    /// that functionally identical interfaces compare deterministically.
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        let interface: ContractInterface = serde_json::from_slice(bytes).map_err(|error| {
+            ObservatoryError::decode(format!("invalid interface JSON: {error}"))
+        })?;
+        if interface.schema_version != INTERFACE_SCHEMA_VERSION {
+            return Err(ObservatoryError::decode(format!(
+                "unsupported interface schema version `{}`; expected `{INTERFACE_SCHEMA_VERSION}`",
+                interface.schema_version
+            )));
+        }
+        let mut interface = interface;
+        interface.canonicalize();
+        Ok(interface)
+    }
+
+    /// Parse and validate a canonical interface JSON string.
+    pub fn from_json_str(text: &str) -> Result<Self> {
+        Self::from_json(text.as_bytes())
     }
 
     /// Sort all name-keyed collections. Field/parameter/case order is preserved.
