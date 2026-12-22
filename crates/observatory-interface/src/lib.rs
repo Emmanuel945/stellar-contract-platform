@@ -22,7 +22,7 @@
 //! makes the fingerprint insensitive to documentation edits at the cost of not
 //! covering the public documentation itself.
 
-use observatory_core::hash::sha256_hex;
+use observatory_core::hash::{sha256_hex, HashAlgorithm};
 use observatory_core::{ObservatoryError, Result};
 use observatory_spec::{
     ContractSpec, SpecEnum, SpecErrorEnum, SpecEvent, SpecFunction, SpecStruct, SpecType, SpecUnion,
@@ -59,6 +59,15 @@ impl CanonicalizeOptions {
     pub const fn ignoring_docs() -> Self {
         Self { ignore_docs: true }
     }
+}
+
+/// A fingerprint digest paired with the algorithm that produced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceFingerprint {
+    /// Hash algorithm used to produce `digest`.
+    pub algorithm: HashAlgorithm,
+    /// Lowercase hex digest of the canonical interface JSON.
+    pub digest: String,
 }
 
 /// A canonical, order-independent view of a contract's public interface.
@@ -303,6 +312,29 @@ impl ContractInterface {
     /// options.
     pub fn fingerprint_with(&self, options: CanonicalizeOptions) -> Result<String> {
         Ok(sha256_hex(&self.canonical_json_with(options)?))
+    }
+
+    /// The deterministic fingerprint of the canonical interface using
+    /// `algorithm`, reporting the algorithm alongside the digest.
+    ///
+    /// Uses the default canonicalization options. [`HashAlgorithm::Sha256`]
+    /// produces the same digest as [`ContractInterface::fingerprint`].
+    pub fn fingerprint_with_algorithm(
+        &self,
+        algorithm: HashAlgorithm,
+    ) -> Result<InterfaceFingerprint> {
+        self.fingerprint_with_algorithm_and_options(algorithm, CanonicalizeOptions::standard())
+    }
+
+    /// The deterministic fingerprint with explicit canonicalization options
+    /// and hash algorithm, reporting the algorithm alongside the digest.
+    pub fn fingerprint_with_algorithm_and_options(
+        &self,
+        algorithm: HashAlgorithm,
+        options: CanonicalizeOptions,
+    ) -> Result<InterfaceFingerprint> {
+        let digest = algorithm.hash_hex(&self.canonical_json_with(options)?);
+        Ok(InterfaceFingerprint { algorithm, digest })
     }
 
     /// Reconstruct a normalized specification for validation or summarization.
@@ -724,6 +756,59 @@ mod tests {
         assert_eq!(
             interface.fingerprint().unwrap(),
             "55b4750964574865fa8ecb0a1b6c772fd9b666cf5e6f556832011ad1f3a0f1d4"
+        );
+        let default = interface
+            .fingerprint_with_algorithm(HashAlgorithm::default())
+            .unwrap();
+        assert_eq!(default.algorithm, HashAlgorithm::Sha256);
+        assert_eq!(default.digest, interface.fingerprint().unwrap());
+    }
+
+    #[test]
+    fn selectable_hash_algorithm_is_reported() {
+        let interface = ContractInterface::from_spec(spec(vec![spec_function(
+            "ping",
+            &[("n", ScSpecTypeDef::U32)],
+            Some(ScSpecTypeDef::Bool),
+        )]));
+        let canonical = interface.canonical_json().unwrap();
+        let sha256 = interface
+            .fingerprint_with_algorithm(HashAlgorithm::Sha256)
+            .unwrap();
+        let sha512 = interface
+            .fingerprint_with_algorithm(HashAlgorithm::Sha512)
+            .unwrap();
+
+        assert_eq!(sha256.algorithm, HashAlgorithm::Sha256);
+        assert_eq!(sha256.digest, HashAlgorithm::Sha256.hash_hex(&canonical));
+        assert_eq!(sha512.algorithm, HashAlgorithm::Sha512);
+        assert_eq!(sha512.digest, HashAlgorithm::Sha512.hash_hex(&canonical));
+        assert_eq!(sha512.digest.len(), 128);
+        assert_ne!(sha256.digest, sha512.digest);
+
+        let value = serde_json::to_value(&sha512).unwrap();
+        assert_eq!(value["algorithm"], "sha512");
+        assert_eq!(value["digest"], sha512.digest);
+    }
+
+    #[test]
+    fn algorithm_selection_respects_canonicalize_options() {
+        let plain = ContractInterface::from_spec(spec(vec![spec_function(
+            "f",
+            &[("x", ScSpecTypeDef::U32)],
+            None,
+        )]));
+        let mut documented = plain.clone();
+        documented.functions[0].doc = "function docs".to_string();
+
+        let options = CanonicalizeOptions::ignoring_docs();
+        assert_eq!(
+            plain
+                .fingerprint_with_algorithm_and_options(HashAlgorithm::Sha512, options)
+                .unwrap(),
+            documented
+                .fingerprint_with_algorithm_and_options(HashAlgorithm::Sha512, options)
+                .unwrap()
         );
     }
 
