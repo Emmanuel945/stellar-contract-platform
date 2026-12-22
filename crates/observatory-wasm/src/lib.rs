@@ -505,6 +505,29 @@ pub fn artifact_fingerprint(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }
 
+/// Byte size and digest of the raw `contractspecv0` custom section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractSpecFingerprint {
+    /// Raw section payload size in bytes.
+    pub size_bytes: usize,
+    /// SHA-256 of the raw section payload, lowercase hex.
+    pub sha256: String,
+}
+
+/// Compute the digest of the raw `contractspecv0` custom section, if present.
+///
+/// The digest covers the section payload bytes as stored in the artifact. It
+/// is informational and independent of canonical interface fingerprinting.
+pub fn contract_spec_fingerprint(bytes: &[u8]) -> Result<Option<ContractSpecFingerprint>> {
+    let Some(section) = extract_custom_section(bytes, CONTRACT_SPEC_SECTION)? else {
+        return Ok(None);
+    };
+    Ok(Some(ContractSpecFingerprint {
+        size_bytes: section.len(),
+        sha256: artifact_fingerprint(&section),
+    }))
+}
+
 /// Compute the artifact fingerprint by streaming the file in bounded chunks.
 ///
 /// Unlike [`artifact_fingerprint`], this never holds the whole artifact in

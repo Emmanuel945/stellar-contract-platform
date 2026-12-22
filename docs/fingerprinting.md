@@ -68,6 +68,35 @@ names, field order, type tags). Changing a digest therefore requires a
 deliberate decision that the wire format has changed; it must never be updated
 merely to make a test pass.
 
+## Explain mode (`--explain`)
+
+`fingerprint <wasm> --explain` prints the same default fingerprint values as a
+normal run (`artifact_sha256` and, when available, `interface_sha256`) plus a
+stable component list. JSON output adds a `components` array; text output adds a
+`components:` block. Each component carries a `name`, a `size_bytes`, and a
+lowercase hex `sha256` (or `null` when the component is absent or unavailable).
+
+The component list is always ordered as follows:
+
+| Component | Covers | Status |
+| --------- | ------ | ------ |
+| `artifact` | The exact WASM bytes (same digest as `artifact_sha256`) | Authoritative artifact identity |
+| `contract_spec` | The raw `contractspecv0` custom-section payload | Informational only |
+| `canonical_interface` | The canonical interface JSON (same digest as `interface_sha256`) | Interface identity |
+
+The `contract_spec` and `canonical_interface` component digests are
+**informational**. They are intended to explain which part of an artifact
+changed and are **not part of the compatibility contract**; compatibility
+decisions are made by the interface diff and compatibility policy, not by
+comparing these component digests. In particular, reordering declarations can
+change the raw `contract_spec` digest without changing the canonical interface
+digest.
+
+Explain mode reads the artifact with the same bounded, read-only path as the
+default command. When an artifact exceeds the in-memory load bound, the
+`artifact` component is still reported from the streaming hash while the
+in-memory components are `null`.
+
 ## Warning
 
 ```
