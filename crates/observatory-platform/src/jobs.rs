@@ -29,7 +29,7 @@ pub enum JobState {
     Succeeded,
     /// Failed permanently after the attempt budget.
     Failed,
-    /// Cancelled before it started.
+    /// Cancelled while queued or running.
     Cancelled,
 }
 
