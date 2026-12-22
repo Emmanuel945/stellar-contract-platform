@@ -81,6 +81,50 @@ pub enum SpecType {
     },
 }
 
+impl SpecType {
+    /// Visit every named user-defined type referenced by this type.
+    ///
+    /// Nested generic containers are traversed depth-first in declaration
+    /// order. Named type definitions are not expanded, so recursive or cyclic
+    /// references between user-defined types cannot cause infinite recursion.
+    pub fn for_each_udt_reference(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            SpecType::Option(inner) | SpecType::Vec(inner) => {
+                inner.for_each_udt_reference(&mut *visit);
+            }
+            SpecType::Result { ok, error } => {
+                ok.for_each_udt_reference(&mut *visit);
+                error.for_each_udt_reference(&mut *visit);
+            }
+            SpecType::Map { key, value } => {
+                key.for_each_udt_reference(&mut *visit);
+                value.for_each_udt_reference(&mut *visit);
+            }
+            SpecType::Tuple(types) => {
+                for ty in types {
+                    ty.for_each_udt_reference(&mut *visit);
+                }
+            }
+            SpecType::Udt { name } => visit(name),
+            _ => {}
+        }
+    }
+
+    /// All named user-defined types referenced by this type, in traversal order.
+    #[must_use]
+    pub fn udt_references(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        self.for_each_udt_reference(&mut |name| names.push(name));
+        names
+    }
+
+    /// Whether this type references a named user-defined type.
+    #[must_use]
+    pub fn references_udt(&self) -> bool {
+        self.udt_references().first().is_some()
+    }
+}
+
 impl fmt::Display for SpecType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

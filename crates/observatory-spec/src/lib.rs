@@ -6,6 +6,7 @@
 //! [`model::ContractSpec`].
 
 pub mod model;
+pub mod validate;
 
 use std::io::Cursor;
 
@@ -21,6 +22,7 @@ pub use model::{
     ContractSpec, SpecEnum, SpecEnumCase, SpecErrorEnum, SpecEvent, SpecEventParam, SpecField,
     SpecFunction, SpecParam, SpecStruct, SpecType, SpecUnion, SpecUnionCase,
 };
+pub use validate::{first_unknown_type_reference, validate_udt_references, SpecValidationError};
 
 /// Maximum byte length of a specification symbol or declared name.
 ///
@@ -262,42 +264,11 @@ pub fn validate(spec: &ContractSpec) -> Vec<SpecIssue> {
         });
     }
 
-    let known: std::collections::BTreeSet<&str> = udt_names.iter().map(String::as_str).collect();
-    let mut references = Vec::new();
-    for function in &spec.functions {
-        for input in &function.inputs {
-            collect_references(&input.ty, &mut references);
-        }
-        for output in &function.outputs {
-            collect_references(output, &mut references);
-        }
-    }
-    for item in &spec.structs {
-        for field in &item.fields {
-            collect_references(&field.ty, &mut references);
-        }
-    }
-    for item in &spec.unions {
-        for case in &item.cases {
-            for ty in &case.types {
-                collect_references(ty, &mut references);
-            }
-        }
-    }
-    for event in &spec.events {
-        for param in &event.params {
-            collect_references(&param.ty, &mut references);
-        }
-    }
-    references.sort_unstable();
-    references.dedup();
-    for reference in references {
-        if !known.contains(reference.as_str()) {
-            issues.push(SpecIssue {
-                severity: SpecSeverity::Error,
-                message: format!("reference to unknown type `{reference}`"),
-            });
-        }
+    if let Some(error) = first_unknown_type_reference(spec) {
+        issues.push(SpecIssue {
+            severity: SpecSeverity::Error,
+            message: error.to_string(),
+        });
     }
 
     let mut event_names: Vec<&str> = spec.events.iter().map(|e| e.name.as_str()).collect();
@@ -417,27 +388,6 @@ pub fn summarize(spec: &ContractSpec) -> SpecReport {
         error_enums: spec.error_enums.len(),
         events: spec.events.len(),
         issues: validate(spec),
-    }
-}
-
-fn collect_references(ty: &SpecType, out: &mut Vec<String>) {
-    match ty {
-        SpecType::Option(inner) | SpecType::Vec(inner) => collect_references(inner, out),
-        SpecType::Result { ok, error } => {
-            collect_references(ok, out);
-            collect_references(error, out);
-        }
-        SpecType::Map { key, value } => {
-            collect_references(key, out);
-            collect_references(value, out);
-        }
-        SpecType::Tuple(types) => {
-            for ty in types {
-                collect_references(ty, out);
-            }
-        }
-        SpecType::Udt { name } => out.push(name.clone()),
-        _ => {}
     }
 }
 
@@ -671,6 +621,22 @@ mod tests {
         assert!(issues
             .iter()
             .any(|issue| issue.message.contains("unknown type `Missing`")));
+    }
+
+    #[test]
+    fn validation_reports_missing_udt_with_referencing_path() {
+        let spec = normalize(vec![spec_function("b", &[("x", ty_udt("Missing"))], None)]);
+        let issues = validate(&spec);
+        let issue = issues
+            .iter()
+            .find(|issue| issue.message.contains("unknown type `Missing`"))
+            .expect("missing unknown type issue");
+        assert_eq!(issue.severity, SpecSeverity::Error);
+        assert!(
+            issue.message.contains("function `b` parameter `x`"),
+            "{}",
+            issue.message
+        );
     }
 
     #[test]

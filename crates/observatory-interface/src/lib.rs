@@ -399,14 +399,7 @@ fn event_shape(item: &SpecEvent) -> SpecEvent {
 /// Whether `ty` references a named user-defined type.
 #[must_use]
 pub fn type_references_udt(ty: &SpecType) -> bool {
-    match ty {
-        SpecType::Udt { .. } => true,
-        SpecType::Option(inner) | SpecType::Vec(inner) => type_references_udt(inner),
-        SpecType::Result { ok, error } => type_references_udt(ok) || type_references_udt(error),
-        SpecType::Map { key, value } => type_references_udt(key) || type_references_udt(value),
-        SpecType::Tuple(types) => types.iter().any(type_references_udt),
-        _ => false,
-    }
+    ty.references_udt()
 }
 
 #[cfg(test)]
